@@ -54,9 +54,15 @@ pub fn is_deck_url(url: &Url) -> bool {
     }
 }
 
-/// The deck webview may show `url`: deck files and `about:blank` (no deck) only.
+/// A deck page: an `.html`/`.htm` file served by `mpc`.
+pub fn is_deck_page(url: &Url) -> bool {
+    let path = url.path().to_ascii_lowercase();
+    is_deck_url(url) && (path.ends_with(".html") || path.ends_with(".htm"))
+}
+
+/// The deck webview may show `url`: deck pages and `about:blank` (no deck) only.
 pub fn is_allowed_deck_navigation(url: &Url) -> bool {
-    is_deck_url(url) || (url.scheme() == "about" && url.path() == "blank")
+    is_deck_page(url) || (url.scheme() == "about" && url.path() == "blank")
 }
 
 /// An external page to show in the system browser instead.
@@ -86,7 +92,8 @@ pub fn app_url(dev_url: Option<&Url>) -> Url {
 /// - The navigation hook enforces `is_allowed_main_navigation` on every platform. The main page
 ///   has no frames (its CSP has `frame-src 'none'`), so on WebKit, where the hook also sees
 ///   subframe navigations, nothing legitimate is refused.
-/// - The page-load hook sends any other page that still starts loading back to the app.
+/// - The page-load hook sends any other page that still starts loading back to the app, and
+///   hides the deck view whenever a main page starts loading.
 ///
 /// External http(s) links that reach the main webview open in the system browser.
 pub fn guard<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
@@ -115,6 +122,13 @@ pub fn guard<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
             false
         })
         .on_page_load(|webview, payload| {
+            // A new main page (a reload, F5) has no deck slot until its UI reports one: the
+            // deck view must not stay over it.
+            if webview.label() == MAIN && payload.event() == PageLoadEvent::Started {
+                if let Some(deck) = webview.app_handle().try_state::<std::sync::Arc<crate::deck::Deck>>() {
+                    deck.main_page_loading();
+                }
+            }
             let dev = dev(webview);
             if webview.label() != MAIN || payload.event() != PageLoadEvent::Started || is_allowed_main_navigation(payload.url(), &app_origins(dev.as_ref())) {
                 return;
@@ -188,6 +202,35 @@ mod tests {
         assert!(!ok("data:text/html,x"));
         assert!(is_deck_url(&u("mpc://localhost/a.html")));
         assert!(!is_deck_url(&u("about:blank")));
+    }
+
+    /// Only HTML pages may be the deck's top document: a script-bearing SVG, XHTML or XML file
+    /// in the course would run on the `mpc` origin without the deck CSP; other files would
+    /// download.
+    #[test]
+    fn the_deck_may_only_show_html_pages() {
+        let ok = |s: &str| is_allowed_deck_navigation(&u(s));
+        assert!(ok("mpc://localhost/l/a/a.html"));
+        assert!(ok("mpc://localhost/l/a/A.HTM?v=2#4"));
+        assert!(ok("http://mpc.localhost/l/a/a.htm"));
+        for bad in [
+            "mpc://localhost/x/evil.svg",
+            "http://mpc.localhost/x/evil.svg",
+            "mpc://localhost/x/evil.xhtml",
+            "mpc://localhost/x/evil.xml",
+            "mpc://localhost/x/evil.svg?a.html",
+            "mpc://localhost/x/evil.svg#a.html",
+            "mpc://localhost/AGENTS.md",
+            "mpc://localhost/l/a/a.pdf",
+            "mpc://localhost/l/a/",
+            "mpc://localhost/l/a/html",
+            "mpc://localhost/x/a.ht%6Dl",
+        ] {
+            assert!(!ok(bad), "{bad}");
+            assert!(!is_deck_page(&u(bad)), "{bad}");
+        }
+        assert!(is_deck_page(&u("mpc://localhost/l/a/a.html")));
+        assert!(!is_deck_page(&u("about:blank")));
     }
 
     #[test]

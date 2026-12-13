@@ -78,16 +78,32 @@ fn without_fragment(u: &Url) -> Url {
 }
 
 impl Inner {
+    /// Where the webview shows: its bounds when it has a page and a place, else hidden (None).
+    fn shown(&self) -> Option<Bounds> {
+        self.url.as_ref().and(self.bounds)
+    }
+
+    /// The main page (re)started loading (a reload, F5): its deck slot is gone until the UI
+    /// reports it again, so the deck view hides and unloads.
+    fn main_page_loading(&mut self) {
+        if let (Some(w), Some(_)) = (&self.webview, &self.url) {
+            let _ = w.navigate("about:blank".parse().expect("about:blank"));
+        }
+        self.url = None;
+        self.bounds = None;
+        self.apply();
+    }
+
     /// Shows the webview at its bounds when it has a page and a place, else hides it.
     fn apply(&self) {
         let Some(w) = &self.webview else { return };
-        match (&self.url, self.bounds) {
-            (Some(_), Some(b)) => {
+        match self.shown() {
+            Some(b) => {
                 let _ = w.set_position(LogicalPosition::new(b.x, b.y));
                 let _ = w.set_size(LogicalSize::new(b.width, b.height));
                 let _ = w.show();
             }
-            _ => {
+            None => {
                 let _ = w.hide();
             }
         }
@@ -138,7 +154,7 @@ impl Deck {
         let url = match url {
             Some(s) => {
                 let u = Url::parse(s).map_err(|e| format!("Bad deck URL: {e}"))?;
-                if !nav::is_deck_url(&u) {
+                if !nav::is_deck_page(&u) {
                     return Err("Not a deck URL.".into());
                 }
                 Some(without_fragment(&u))
@@ -180,6 +196,11 @@ impl Deck {
         self.0.lock().unwrap().goto(slide);
     }
 
+    /// The main page (re)started loading: hide and unload until its UI reports again.
+    pub fn main_page_loading(&self) {
+        self.0.lock().unwrap().main_page_loading();
+    }
+
     /// Places the deck over `rect`; None (or an empty rectangle) hides it.
     pub fn set_bounds(&self, rect: Option<ViewerRect>) {
         let mut inner = self.0.lock().unwrap();
@@ -194,6 +215,24 @@ mod tests {
 
     fn r(x: f64, y: f64, width: f64, height: f64) -> ViewerRect {
         ViewerRect { x, y, width, height }
+    }
+
+    /// After a main-page reload the deck view stays hidden (and unloaded) until the new page
+    /// reports a deck and a rectangle again.
+    #[test]
+    fn a_main_page_reload_hides_the_deck_until_reported_again() {
+        let b = Bounds { x: 1.0, y: 2.0, width: 3.0, height: 4.0 };
+        let mut i = Inner { url: Some("mpc://localhost/a.html".parse().unwrap()), bounds: Some(b), ..Default::default() };
+        assert_eq!(i.shown(), Some(b));
+        i.main_page_loading();
+        assert_eq!(i.shown(), None);
+        assert_eq!(i.url, None);
+        assert_eq!(i.bounds, None);
+        // The new page reports its rectangle first: still hidden until it loads a deck.
+        i.bounds = Some(b);
+        assert_eq!(i.shown(), None);
+        i.url = Some("mpc://localhost/a.html".parse().unwrap());
+        assert_eq!(i.shown(), Some(b));
     }
 
     #[test]

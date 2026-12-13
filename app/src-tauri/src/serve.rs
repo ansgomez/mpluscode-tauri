@@ -9,12 +9,12 @@ use tauri::http::{header, Response, StatusCode};
 /// The scheme name (`mpc://localhost/…`, on Windows `http://mpc.localhost/…`).
 pub const SCHEME: &str = "mpc";
 
-/// Reports the Marp hash (the slide) to the app without Tauri IPC: a request to the beacon
-/// path of the page's own `mpc` origin (`SLIDE_BEACON`; the deck CSP allows that path and no
+/// Reports the Marp hash (the slide) and the page's path (which deck) to the app without Tauri
+/// IPC: a request to the beacon path of the page's own `mpc` origin (`SLIDE_BEACON`; the deck CSP allows that path and no
 /// other fetch). An image load is the fallback if fetch fails. The history wrappers catch hash
 /// updates that bespoke makes without a `hashchange`. The app moves the deck by setting
 /// `location.hash` from Rust (`deck::goto_script`); the page listens to nothing.
-pub const SLIDE_SCRIPT: &str = r##"<script>(function(){var last=null;function post(){var h=location.hash;if(!h||h===last)return;last=h;var u="/__mpc/slide?n="+encodeURIComponent(location.hash);function img(){new Image().src=u}try{fetch(u,{cache:"no-store"}).catch(img)}catch(e){img()}}addEventListener("load",post);addEventListener("hashchange",post);["replaceState","pushState"].forEach(function(n){var o=history[n];history[n]=function(){var r=o.apply(this,arguments);post();return r}})})();</script>"##;
+pub const SLIDE_SCRIPT: &str = r##"<script>(function(){var last=null;function post(){var h=location.hash;if(!h||h===last)return;last=h;var u="/__mpc/slide?n="+encodeURIComponent(location.hash)+"&p="+encodeURIComponent(location.pathname);function img(){new Image().src=u}try{fetch(u,{cache:"no-store"}).catch(img)}catch(e){img()}}addEventListener("load",post);addEventListener("hashchange",post);["replaceState","pushState"].forEach(function(n){var o=history[n];history[n]=function(){var r=o.apply(this,arguments);post();return r}})})();</script>"##;
 
 /// The folder the viewer may read: the course root, except when that is the user's home or a
 /// filesystem root, or holds the home folder (a dotfiles repo or a stray `AGENTS.md`): then only
@@ -215,8 +215,23 @@ img-src mpc: http://mpc.localhost data: blob: https:; \
 media-src mpc: http://mpc.localhost data: blob:; \
 connect-src mpc://localhost/__mpc/slide http://mpc.localhost/__mpc/slide; form-action 'none'; frame-src 'none'";
 
+/// The Content-Security-Policy of every other `mpc` response (files, errors, the beacon). A CSP
+/// on a subresource is ignored, so images, fonts, media and the app's PDF fetches are not
+/// affected; a non-HTML file opened as a document (a script-bearing SVG, XHTML, XML) runs no
+/// script and fetches nothing. SVG images keep their inline styles and local images.
+pub const ASSET_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src mpc: http://mpc.localhost data:";
+
 /// The path the deck page requests to report its slide (`?n=<location.hash>`).
 pub const SLIDE_BEACON: &str = "/__mpc/slide";
+
+/// A beacon query: the reporting page's path (`p`, its `location.pathname`, decoded) and the
+/// slide it names (`n`). None if either is missing or bad.
+pub fn parse_beacon(query: Option<&str>) -> Option<(String, usize)> {
+    let n = beacon_slide(query)?;
+    let raw = query?.split('&').find_map(|kv| kv.strip_prefix("p="))?;
+    let path = percent_decode(raw).filter(|p| p.starts_with('/'))?;
+    Some((path, n))
+}
 
 /// The slide a beacon query names (`n=%234`, `n=4`, `n=%234.2`: slide 4); None for anything
 /// else.
@@ -233,11 +248,12 @@ pub fn beacon_slide(query: Option<&str>) -> Option<usize> {
     num.parse().ok().filter(|&n| n >= 1)
 }
 
-/// Answers a slide beacon: 204 after reporting a valid slide, 400 (and no report) otherwise.
-pub fn slide_beacon(query: Option<&str>, report: impl FnOnce(usize)) -> Response<Vec<u8>> {
-    let status = match beacon_slide(query) {
-        Some(n) => {
-            report(n);
+/// Answers a slide beacon: 204 after reporting a valid page path and slide, 400 (and no
+/// report) otherwise.
+pub fn slide_beacon(query: Option<&str>, report: impl FnOnce(&str, usize)) -> Response<Vec<u8>> {
+    let status = match parse_beacon(query) {
+        Some((page, n)) => {
+            report(&page, n);
             StatusCode::NO_CONTENT
         }
         None => StatusCode::BAD_REQUEST,
@@ -245,6 +261,7 @@ pub fn slide_beacon(query: Option<&str>, report: impl FnOnce(usize)) -> Response
     Response::builder()
         .status(status)
         .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_SECURITY_POLICY, ASSET_CSP)
         .body(Vec::new())
         .unwrap_or_default()
 }
@@ -279,19 +296,22 @@ pub fn respond_with(served: &Served, req: &Req, app_origins: &[tauri::Url], max_
     if let Some(o) = req.origin.filter(|o| is_app_origin(o, app_origins)) {
         builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, o).header(header::VARY, "Origin");
     }
-    let fail = |b: tauri::http::response::Builder, status: StatusCode| b.status(status).header(header::CONTENT_TYPE, "text/plain").body(Vec::new());
+    let fail = |b: tauri::http::response::Builder, status: StatusCode| {
+        let has_csp = b.headers_ref().is_some_and(|h| h.contains_key(header::CONTENT_SECURITY_POLICY));
+        let b = if has_csp { b } else { b.header(header::CONTENT_SECURITY_POLICY, ASSET_CSP) };
+        b.status(status).header(header::CONTENT_TYPE, "text/plain").body(Vec::new())
+    };
     let response = (|| {
         let f = match served.resolve(req.path) {
             Ok(f) => f,
             Err(status) => return fail(builder, status),
         };
         let ty = content_type(&f);
-        let mut builder = builder.header(header::CONTENT_TYPE, ty);
-        let Ok(len) = std::fs::metadata(&f).map(|m| m.len()) else { return fail(builder, StatusCode::NOT_FOUND) };
         let html = ty.starts_with("text/html");
-        if html {
-            builder = builder.header(header::CONTENT_SECURITY_POLICY, DECK_CSP);
-        }
+        // Every response has a policy: HTML the deck's, anything else (opened as a document by
+        // a deck, e.g. a script-bearing SVG) the strict one.
+        let builder = builder.header(header::CONTENT_TYPE, ty).header(header::CONTENT_SECURITY_POLICY, if html { DECK_CSP } else { ASSET_CSP });
+        let Ok(len) = std::fs::metadata(&f).map(|m| m.len()) else { return fail(builder, StatusCode::NOT_FOUND) };
         let range = if html { ByteRange::Full } else { parse_range(req.range, len) };
         // Media without a range gets its first part: never a whole video in memory.
         let range = match range {
@@ -434,6 +454,7 @@ mod tests {
     #[test]
     fn the_slide_script_reports_through_the_beacon_only() {
         assert!(SLIDE_SCRIPT.contains("\"/__mpc/slide?n=\"+encodeURIComponent(location.hash)"), "{SLIDE_SCRIPT}");
+        assert!(SLIDE_SCRIPT.contains("\"&p=\"+encodeURIComponent(location.pathname)"), "{SLIDE_SCRIPT}");
         for gone in ["postMessage", "parent", "addEventListener(\"message\"", "mpc-goto", "__TAURI", "invoke"] {
             assert!(!SLIDE_SCRIPT.contains(gone), "{gone} in {SLIDE_SCRIPT}");
         }
@@ -552,8 +573,41 @@ mod tests {
         has("media-src", &["mpc:", "http://mpc.localhost", "data:", "blob:"]);
         has("img-src", &["mpc:", "http://mpc.localhost", "data:", "blob:", "https:"]);
         assert!(!csp.contains("'unsafe-eval'") && !csp.contains('*'), "{csp}");
-        // Only documents get it.
-        assert!(get("/f.woff2").headers().get(header::CONTENT_SECURITY_POLICY).is_none());
+        // Other files get the strict asset policy, not this one.
+        assert_eq!(get("/f.woff2").headers()[header::CONTENT_SECURITY_POLICY], ASSET_CSP);
+    }
+
+    /// Every `mpc` response carries a CSP: a course SVG (or XHTML, XML) opened as a document
+    /// must not run script or fetch course files. SVG images still render (inline styles, local
+    /// and data images).
+    #[test]
+    fn every_response_carries_a_csp() {
+        let d = tempfile::tempdir().unwrap();
+        for f in ["evil.svg", "x.xhtml", "x.xml", "d.pdf", "f.woff2", "v.mp4", "AGENTS.md"] {
+            put(&d.path().join(f), "<svg xmlns='http://www.w3.org/2000/svg'><script>fetch('/AGENTS.md')</script></svg>");
+        }
+        let s = Served::default();
+        s.set(Some(d.path()));
+        let o = origins();
+        let csp_of = |r: &Response<Vec<u8>>| r.headers().get(header::CONTENT_SECURITY_POLICY).map(|v| v.to_str().unwrap().to_string());
+        let get = |p: &str| respond(&s, &Req { path: p, range: None, origin: None }, &o);
+        let mut all: Vec<(String, Response<Vec<u8>>)> = ["/evil.svg", "/x.xhtml", "/x.xml", "/d.pdf", "/f.woff2", "/v.mp4", "/AGENTS.md", "/missing.svg", "/../x"]
+            .iter()
+            .map(|p| (p.to_string(), get(p)))
+            .collect();
+        all.push(("beacon 204".into(), slide_beacon(Some("n=1&p=%2Fa.html"), |_, _| {})));
+        all.push(("beacon 400".into(), slide_beacon(Some("n=x"), |_, _| {})));
+        for (what, r) in &all {
+            let csp = csp_of(r).unwrap_or_else(|| panic!("{what}: no CSP"));
+            let dirs: Vec<&str> = csp.split(';').map(str::trim).collect();
+            assert!(dirs.contains(&"default-src 'none'"), "{what}: {csp}");
+            assert!(!csp.contains("script-src") && !csp.contains("connect-src") && !csp.contains("unsafe-eval"), "{what}: {csp}");
+            assert!(!csp.contains("https:") && !csp.contains('*'), "{what}: {csp}");
+        }
+        let svg = csp_of(&get("/evil.svg")).unwrap();
+        assert!(svg.contains("style-src 'unsafe-inline'"), "{svg}");
+        assert!(svg.contains("img-src mpc: http://mpc.localhost data:"), "{svg}");
+        assert_eq!(get("/evil.svg").headers()[header::CONTENT_TYPE], "image/svg+xml");
     }
 
     #[test]
@@ -569,20 +623,31 @@ mod tests {
         }
     }
 
-    /// A valid slide is reported once and answered 204; garbage gets 400 and no report.
+    /// The page path comes along (decoded), so a late beacon from another deck can be told apart.
+    #[test]
+    fn beacon_queries_carry_the_page_path() {
+        assert_eq!(parse_beacon(Some("n=%234&p=%2Fl%2Fa%2Fa.html")), Some(("/l/a/a.html".into(), 4)));
+        assert_eq!(parse_beacon(Some("p=/l/my%20deck/d%C3%BC.html&n=2")), Some(("/l/my deck/dü.html".into(), 2)));
+        for bad in [Some("n=%234"), Some("n=%234&p="), Some("n=x&p=%2Fa.html"), Some("n=4&p=%FF"), Some("n=4&p=a.html"), None] {
+            assert_eq!(parse_beacon(bad), None, "{bad:?}");
+        }
+    }
+
+    /// A valid beacon is reported once (page path and slide) and answered 204; garbage gets 400
+    /// and no report.
     #[test]
     fn slide_beacon_reports_valid_slides_only() {
-        let mut got = Vec::new();
-        let r = slide_beacon(Some("n=%233"), |n| got.push(n));
+        let mut got: Vec<(String, usize)> = Vec::new();
+        let r = slide_beacon(Some("n=%233&p=%2Fl%2Fa%2Fa.html"), |p, n| got.push((p.to_string(), n)));
         assert_eq!(r.status(), StatusCode::NO_CONTENT);
         assert!(r.body().is_empty());
         assert_eq!(r.headers()[header::CACHE_CONTROL], "no-store");
-        assert_eq!(got, [3]);
-        for bad in [Some("n=%23x"), Some("n="), None] {
-            let r = slide_beacon(bad, |n| got.push(n));
+        assert_eq!(got, [("/l/a/a.html".to_string(), 3)]);
+        for bad in [Some("n=%23x&p=%2Fa.html"), Some("n=&p=%2Fa.html"), Some("n=%233"), None] {
+            let r = slide_beacon(bad, |p, n| got.push((p.to_string(), n)));
             assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad:?}");
         }
-        assert_eq!(got, [3], "no report for garbage");
+        assert_eq!(got.len(), 1, "no report for garbage");
     }
 
     #[test]

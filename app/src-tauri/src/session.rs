@@ -603,16 +603,35 @@ impl Session {
         Ok(())
     }
 
-    /// The HTML deck reports `slide` (its beacon): the open deck's selection follows, and the
-    /// window hears of it (`deck-slide`). Nothing happens without an open deck.
-    pub fn deck_slide(&self, slide: usize) {
-        let deck = {
-            let mut st = self.st();
-            let Some(d) = st.deck.filter(|_| st.course.is_some()) else { return };
-            st.slide = Some(slide);
-            d
+    /// The HTML deck page `page` (its URL path) reports `slide` (its beacon): if that is the
+    /// open deck's page, its selection follows (clamped to its slides) and the window hears of it
+    /// (`deck-slide`). Anything else is ignored.
+    pub fn deck_slide(&self, page: &str, slide: usize) {
+        let Some((index, deck)) = ({
+            let st = self.st();
+            st.deck.and_then(|d| Some((d, st.course.as_ref()?.decks.get(d)?.clone())))
+        }) else {
+            return;
         };
-        self.sink.emit(AppEvent::DeckSlide { deck_index: deck, slide });
+        // Only the open deck's own page counts: a late beacon from another deck is dropped.
+        let Ok(file) = self.served().resolve(page) else { return };
+        if deck.html().canonicalize().ok() != Some(file) {
+            return;
+        }
+        // At most its last slide.
+        let count = self.deck_slides(index).map(|s| s.len()).unwrap_or(0);
+        if count == 0 {
+            return;
+        }
+        let slide = slide.min(count);
+        {
+            let mut st = self.st();
+            if st.deck != Some(index) {
+                return;
+            }
+            st.slide = Some(slide);
+        }
+        self.sink.emit(AppEvent::DeckSlide { deck_index: index, slide });
     }
 
     pub fn deck_slides(&self, deck: usize) -> Result<Vec<SlideView>, String> {
@@ -1582,29 +1601,51 @@ mod tests {
         assert!(fx.s.context().starts_with("M+Code: no deck is open."));
     }
 
+    fn deck_slides_emitted(fx: &Fx) -> Vec<Value> {
+        fx.rec.all().into_iter().filter(|e| matches!(e, AppEvent::DeckSlide { .. })).map(|e| e.payload()).collect()
+    }
+
     /// The deck's slide beacon moves the selection of the open deck and tells the window.
     #[test]
     fn deck_slide_beacon_selects_and_emits() {
         let fx = marp_fixture();
         // No course: nothing.
-        fx.s.deck_slide(2);
-        assert!(!fx.rec.all().iter().any(|e| matches!(e, AppEvent::DeckSlide { .. })));
+        fx.s.deck_slide("/l/b/b.html", 2);
+        assert!(deck_slides_emitted(&fx).is_empty());
         fx.s.open_folder(&fx.root()).unwrap();
         fx.s.select(Some(1), Some(1)).unwrap();
         assert!(fx.s.context().contains("One"), "{}", fx.s.context());
-        fx.s.deck_slide(3);
+        fx.s.deck_slide("/l/b/b.html", 3);
         assert!(fx.s.context().contains("Three"), "{}", fx.s.context());
-        let got: Vec<_> = fx.rec.all().into_iter().filter(|e| matches!(e, AppEvent::DeckSlide { .. })).collect();
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].name(), "deck-slide");
-        assert_eq!(got[0].payload(), serde_json::json!({ "deck_index": 1, "slide": 3 }));
+        assert_eq!(deck_slides_emitted(&fx), [serde_json::json!({ "deck_index": 1, "slide": 3 })]);
+        assert_eq!(AppEvent::DeckSlide { deck_index: 1, slide: 3 }.name(), "deck-slide");
         // Through the `mpc` handler's beacon path: garbage leaves the selection alone.
-        let r = crate::serve::slide_beacon(Some("n=%23x"), |n| fx.s.deck_slide(n));
+        let r = crate::serve::slide_beacon(Some("n=%23x&p=%2Fl%2Fb%2Fb.html"), |p, n| fx.s.deck_slide(p, n));
         assert_eq!(r.status(), tauri::http::StatusCode::BAD_REQUEST);
         assert!(fx.s.context().contains("Three"));
-        let r = crate::serve::slide_beacon(Some("n=%232"), |n| fx.s.deck_slide(n));
+        let r = crate::serve::slide_beacon(Some("n=%232&p=%2Fl%2Fb%2Fb.html"), |p, n| fx.s.deck_slide(p, n));
         assert_eq!(r.status(), tauri::http::StatusCode::NO_CONTENT);
         assert!(fx.s.context().contains("Two"), "{}", fx.s.context());
+    }
+
+    /// A late beacon from another deck's page (the user switched decks meanwhile) is ignored,
+    /// and a slide past the deck's end is clamped to its last slide.
+    #[test]
+    fn deck_slide_beacon_checks_the_page_and_clamps() {
+        let fx = marp_fixture();
+        fx.s.open_folder(&fx.root()).unwrap();
+        fx.s.select(Some(1), Some(2)).unwrap();
+        // Deck a's page reports while deck b is open: ignored.
+        fx.s.deck_slide("/l/a/a.html", 3);
+        assert!(fx.s.context().contains("Two"), "{}", fx.s.context());
+        // Not a page of the course, or outside it: ignored.
+        fx.s.deck_slide("/l/b/missing.html", 3);
+        fx.s.deck_slide("/../b.html", 3);
+        assert!(deck_slides_emitted(&fx).is_empty(), "{:?}", deck_slides_emitted(&fx));
+        // Past the end (the deck has 3 slides): its last slide.
+        fx.s.deck_slide("/l/b/b.html", 999);
+        assert!(fx.s.context().contains("Three"), "{}", fx.s.context());
+        assert_eq!(deck_slides_emitted(&fx), [serde_json::json!({ "deck_index": 1, "slide": 3 })]);
     }
 
     #[test]

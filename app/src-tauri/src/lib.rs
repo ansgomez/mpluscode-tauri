@@ -124,11 +124,17 @@ pub fn run() {
             let query = request.uri().query().map(str::to_string);
             let from_deck = ctx.webview_label() == nav::DECK;
             std::thread::spawn(move || {
-                let status = |code| tauri::http::Response::builder().status(code).body(Vec::new()).unwrap_or_default();
+                let status = |code| {
+                    tauri::http::Response::builder()
+                        .status(code)
+                        .header(tauri::http::header::CONTENT_SECURITY_POLICY, serve::ASSET_CSP)
+                        .body(Vec::new())
+                        .unwrap_or_default()
+                };
                 let response = match session {
                     // Only the deck webview reports slides.
                     Some(_) if path == serve::SLIDE_BEACON && !from_deck => status(tauri::http::StatusCode::FORBIDDEN),
-                    Some(s) if path == serve::SLIDE_BEACON => serve::slide_beacon(query.as_deref(), |n| s.deck_slide(n)),
+                    Some(s) if path == serve::SLIDE_BEACON => serve::slide_beacon(query.as_deref(), |p, n| s.deck_slide(p, n)),
                     Some(s) => {
                         let req = serve::Req { path: &path, range: range.as_deref(), origin: origin.as_deref() };
                         serve::respond(s.served(), &req, &origins)
