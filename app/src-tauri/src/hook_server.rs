@@ -1,8 +1,8 @@
-//! TCP server for `mpluscode-hook`: one JSON line request, one JSON line response per
-//! connection. Std threads with blocking sockets: the accept loop hands every connection to
+//! TCP server for `mpluscode-hook`: a token line, then one JSON line request; one JSON line
+//! response per connection (protocol in `mpluscode_core::hooks`). Std threads with blocking sockets: the accept loop hands every connection to
 //! its own thread (read timeout 15 s), so a slow or silent client never blocks the others.
 
-use mpluscode_core::{parse_hook, HookEvent, HookRequest, HookResponse, MAX_PAYLOAD};
+use mpluscode_core::{parse_hook, HookEvent, HookRequest, HookResponse, MAX_PAYLOAD, MAX_TOKEN_LINE};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -142,16 +142,19 @@ fn accept_loop(l: TcpListener, stop: Arc<AtomicBool>, on_request: OnRequest, han
     }
 }
 
-/// Reads one request line; a bad token, bad JSON or an oversize line closes the connection
-/// without a reply.
+/// Reads the token line (at most `MAX_TOKEN_LINE` bytes), then, only with the right token,
+/// the request line. A bad token, bad JSON or an oversize line closes the connection without
+/// a reply.
 fn serve(stream: TcpStream, on_request: &OnRequest, handler: &Handler, token: &str) {
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
-    let Some(line) = read_line(&stream) else { return };
-    let Ok(req) = serde_json::from_slice::<HookRequest>(&line) else { return };
-    if !token_eq(req.token.as_bytes(), token.as_bytes()) {
+    let mut r = BufReader::new(&stream);
+    let Some(sent) = read_line(&mut r, MAX_TOKEN_LINE) else { return };
+    if !token_eq(&sent, token.as_bytes()) {
         return;
     }
+    let Some(line) = read_line(&mut r, MAX_LINE) else { return };
+    let Ok(req) = serde_json::from_slice::<HookRequest>(&line) else { return };
     on_request(&req.event);
     let context = parse_hook(&req.event, &req.payload).and_then(|e| handler(e));
     let Ok(mut out) = serde_json::to_vec(&HookResponse { context }) else { return };
@@ -161,16 +164,15 @@ fn serve(stream: TcpStream, on_request: &OnRequest, handler: &Handler, token: &s
     let _ = w.flush();
 }
 
-/// The first line (without `\n`, or up to EOF); `None` when longer than `MAX_LINE`, on a
-/// read error or a timeout.
-fn read_line(stream: &TcpStream) -> Option<Vec<u8>> {
-    let mut r = BufReader::new(stream.take(MAX_LINE as u64 + 1));
+/// The next line (without `\n`, or up to EOF); `None` when longer than `max` (no more than
+/// `max + 1` bytes are read), on a read error or a timeout.
+fn read_line(r: &mut impl BufRead, max: usize) -> Option<Vec<u8>> {
     let mut line = Vec::new();
-    r.read_until(b'\n', &mut line).ok()?;
+    r.by_ref().take(max as u64 + 1).read_until(b'\n', &mut line).ok()?;
     if line.last() == Some(&b'\n') {
         line.pop();
     }
-    (line.len() <= MAX_LINE).then_some(line)
+    (line.len() <= max).then_some(line)
 }
 
 /// Constant-time comparison; an empty expected token never matches.
@@ -212,9 +214,7 @@ mod tests {
     }
 
     fn request(token: &str, event: &str, payload: serde_json::Value) -> Vec<u8> {
-        let mut v = serde_json::to_vec(&HookRequest { token: token.into(), event: event.into(), payload }).unwrap();
-        v.push(b'\n');
-        v
+        mpluscode_core::encode_request(token, &HookRequest { event: event.into(), payload }).unwrap()
     }
 
     fn valid_answered(addr: SocketAddr) {
@@ -247,6 +247,10 @@ mod tests {
         assert!(send_raw(addr, &request("nope", "UserPromptSubmit", json!({}))).is_empty());
         assert!(send_raw(addr, &request("", "UserPromptSubmit", json!({}))).is_empty());
         assert!(send_raw(addr, b"{\"event\":\"Stop\",\"payload\":{}}\n").is_empty());
+        // The old one-line form with the token inside the JSON is refused too.
+        assert!(send_raw(addr, b"{\"token\":\"tok\",\"event\":\"Stop\",\"payload\":{}}\n").is_empty());
+        // A token line longer than the cap.
+        assert!(send_raw(addr, &request(&"t".repeat(MAX_TOKEN_LINE + 1), "Stop", json!({}))).is_empty());
         assert!(seen.lock().unwrap().is_empty());
         valid_answered(addr);
     }
@@ -270,6 +274,26 @@ mod tests {
         // Endless bytes without a newline.
         let out = send_raw(addr, &vec![b'a'; MAX_LINE + 10]);
         assert!(out.is_empty());
+        assert!(seen.lock().unwrap().is_empty());
+        valid_answered(addr);
+    }
+
+    /// Before the token is verified the server reads a few bytes only: a client without the
+    /// token cannot make it buffer megabytes (64 such clients pinned ~512 MiB).
+    #[test]
+    fn unauthenticated_client_is_cut_off_after_a_small_read() {
+        let (_srv, addr, seen) = server("tok");
+        for junk in [vec![b'a'; 64 * 1024], [b"nope\n".as_slice(), &vec![b'a'; 64 * 1024]].concat()] {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let _ = s.write_all(&junk);
+            // The connection stays open on our side: only the server can end it.
+            let t = Instant::now();
+            let mut buf = [0u8; 16];
+            let r = s.read(&mut buf);
+            let closed = matches!(r, Ok(0)) || r.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::ConnectionReset);
+            assert!(closed && t.elapsed() < Duration::from_secs(2), "not cut off: {r:?} after {:?}", t.elapsed());
+        }
         assert!(seen.lock().unwrap().is_empty());
         valid_answered(addr);
     }

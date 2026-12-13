@@ -17,12 +17,26 @@ pub enum HookEvent {
     Idle { session_id: Option<String> },
 }
 
-/// One JSON object per line, one request then one response per connection.
+/// Longest token line the server reads before it has checked the token.
+pub const MAX_TOKEN_LINE: usize = 128;
+
+/// A request is two lines: the token alone (at most `MAX_TOKEN_LINE` bytes, so the server
+/// never buffers much for a client without the token), then this object as one JSON line.
+/// One request, then one response line (`HookResponse`) per connection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HookRequest {
-    pub token: String,
     pub event: String,
     pub payload: Value,
+}
+
+/// The bytes the helper sends: `<token>\n<request JSON>\n`.
+pub fn encode_request(token: &str, req: &HookRequest) -> serde_json::Result<Vec<u8>> {
+    let mut v = Vec::with_capacity(token.len() + 1);
+    v.extend_from_slice(token.as_bytes());
+    v.push(b'\n');
+    serde_json::to_writer(&mut v, req)?;
+    v.push(b'\n');
+    Ok(v)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,11 +157,17 @@ mod tests {
     }
 
     #[test]
-    fn request_is_one_line() {
-        let r = HookRequest { token: "t".into(), event: "Stop".into(), payload: json!({"a": "x\ny"}) };
-        let line = serde_json::to_string(&r).unwrap();
-        assert!(!line.contains('\n'));
-        assert_eq!(serde_json::from_str::<HookRequest>(&line).unwrap(), r);
+    fn request_is_token_line_then_one_json_line() {
+        let r = HookRequest { event: "Stop".into(), payload: json!({"a": "x\ny"}) };
+        let bytes = encode_request("t0k", &r).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        let lines: Vec<&str> = text.split_terminator('\n').collect();
+        assert_eq!(lines.len(), 2, "{text:?}");
+        assert_eq!(lines[0], "t0k");
+        assert!(text.ends_with('\n'));
+        assert_eq!(serde_json::from_str::<HookRequest>(lines[1]).unwrap(), r);
+        // The app's tokens (32 hex digits) fit the token line.
+        const _: () = assert!(32 < MAX_TOKEN_LINE);
         assert_eq!(serde_json::to_string(&HookResponse { context: None }).unwrap(), r#"{"context":null}"#);
     }
 }

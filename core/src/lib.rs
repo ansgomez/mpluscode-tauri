@@ -25,5 +25,5 @@ pub use settings::{AgentKind, CourseSettings, SettingsStore, DEFAULT_CLAUDE_COMM
 pub use shell::sh_quote;
 pub use wsl::{distro_of, effective_distro, from_wsl, is_wsl_unc, to_wsl};
 pub use context::{context_line, style_guide, TurnContext, NO_COMMIT};
-pub use hooks::{claude_settings_json, parse_hook, HookEvent, HookRequest, HookResponse, MAX_PAYLOAD};
+pub use hooks::{claude_settings_json, encode_request, parse_hook, HookEvent, HookRequest, HookResponse, MAX_PAYLOAD, MAX_TOKEN_LINE};
 pub use scan::{changed_files, first_changed_slide, scan_tree, TreeState};

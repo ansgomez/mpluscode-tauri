@@ -25,14 +25,29 @@ fn run(event: &str, addr: Option<&str>, token: Option<&str>, stdin: &[u8]) -> (S
     (out, code, start.elapsed())
 }
 
+/// A fake app: gets the token line and the request line, sends `reply`. The receiver gets
+/// the request line, after checking that the token line came first.
 fn server(reply: &'static str) -> (String, mpsc::Receiver<String>) {
+    server_tok(reply, None)
+}
+
+/// As `server`; with `want`, the token line must be exactly that.
+fn server_tok(reply: &'static str, want: Option<&'static str>) -> (String, mpsc::Receiver<String>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap().to_string();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let (mut s, _) = l.accept().unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let mut token = String::new();
+        r.read_line(&mut token).unwrap();
+        assert!(token.len() <= mpluscode_core::hooks::MAX_TOKEN_LINE + 1, "{token:?}");
+        assert!(!token.trim_end().starts_with('{'), "token line first: {token:?}");
+        if let Some(w) = want {
+            assert_eq!(token, format!("{w}\n"));
+        }
         let mut line = String::new();
-        BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+        r.read_line(&mut line).unwrap();
         tx.send(line).unwrap();
         writeln!(s, "{reply}").unwrap();
     });
@@ -41,12 +56,12 @@ fn server(reply: &'static str) -> (String, mpsc::Receiver<String>) {
 
 #[test]
 fn prints_context_for_user_prompt_submit() {
-    let (addr, rx) = server(r#"{"context":"X"}"#);
+    let (addr, rx) = server_tok(r#"{"context":"X"}"#, Some("tok"));
     let (out, code, _) = run("UserPromptSubmit", Some(&addr), Some("tok"), br#"{"session_id":"s1"}"#);
     assert_eq!(code, 0);
     assert_eq!(out.trim_end(), "X");
     let v: serde_json::Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
-    assert_eq!(v["token"], "tok");
+    assert!(v.get("token").is_none(), "the token travels in its own line only");
     assert_eq!(v["event"], "UserPromptSubmit");
     assert_eq!(v["payload"]["session_id"], "s1");
 }
@@ -62,11 +77,9 @@ fn stop_prints_nothing_even_with_context() {
 
 #[test]
 fn closed_port_exits_zero_quietly_and_fast() {
-    let port = {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
-    let (out, code, el) = run("UserPromptSubmit", Some(&format!("127.0.0.1:{port}")), Some("t"), b"{}");
+    // Port 1 (tcpmux) is closed on test machines. A port freed after binding it could be
+    // taken by another test's silent server running in parallel.
+    let (out, code, el) = run("UserPromptSubmit", Some("127.0.0.1:1"), Some("t"), b"{}");
     assert_eq!((out.as_str(), code), ("", 0));
     assert!(el < Duration::from_secs(10));
 }
@@ -114,4 +127,28 @@ fn oversized_non_json_sends_nothing() {
     let (out, code, _) = run("PostToolUse", Some(&addr), Some("t"), &big);
     assert_eq!((out.as_str(), code), ("", 0));
     assert!(l.accept().is_err());
+}
+
+/// Claude may close the hook's stdout early: the helper must not panic (exit 101 and a
+/// panic message on stderr, which Claude shows).
+#[test]
+fn closed_stdout_does_not_panic() {
+    let (addr, rx) = server(r#"{"context":"X"}"#);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mpluscode-hook"))
+        .arg("UserPromptSubmit")
+        .env("MPLUSCODE_HOOK_ADDR", &addr)
+        .env("MPLUSCODE_HOOK_TOKEN", "tok")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The read end goes away before the helper prints the context.
+    drop(child.stdout.take());
+    child.stdin.take().unwrap().write_all(b"{}").unwrap();
+    rx.recv().unwrap();
+    let mut err = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    let code = child.wait().unwrap().code();
+    assert_eq!((code, err.as_str()), (Some(0), ""));
 }
