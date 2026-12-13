@@ -16,15 +16,20 @@ fn modified(p: &Path) -> Option<SystemTime> {
     fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
-/// Any file under `dir` (recursively) modified after `t`.
+/// Any file or directory under `dir` (recursively) modified after `t`. Symlinks are
+/// skipped entirely (not followed, not counted), so loops cannot recurse forever.
 fn any_newer(dir: &Path, t: SystemTime) -> bool {
     let Ok(entries) = fs::read_dir(dir) else { return false };
     for e in entries.flatten() {
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = e.path();
         if modified(&p).is_some_and(|m| m > t) {
             return true;
         }
-        if p.is_dir() && any_newer(&p, t) {
+        if ft.is_dir() && any_newer(&p, t) {
             return true;
         }
     }
@@ -147,5 +152,28 @@ mod tests {
             pdf_file: Some(tmp.path().join("p.pdf")),
         };
         assert!(stale_kinds(&d).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_loop_in_figures_does_not_hang() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = deck(tmp.path());
+        fs::write(d.markdown.as_ref().unwrap(), "# a").unwrap();
+        set_age(d.markdown.as_ref().unwrap(), 300);
+        fs::write(d.html(), "x").unwrap();
+        fs::write(d.pdf(), "x").unwrap();
+        let figs = tmp.path().join("figures");
+        fs::create_dir_all(&figs).unwrap();
+        fs::write(figs.join("a.png"), "x").unwrap();
+        set_age(&figs.join("a.png"), 200);
+        set_age(&figs, 200);
+        std::os::unix::fs::symlink("..", figs.join("self")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(stale_kinds(&d));
+        });
+        let kinds = rx.recv_timeout(Duration::from_secs(5)).expect("walk hung on symlink loop");
+        assert!(kinds.is_empty());
     }
 }
