@@ -25,7 +25,13 @@ pub struct Env {
 fn rel(p: &Path, root: &Path) -> String {
     let r = p.strip_prefix(root).unwrap_or(p);
     let parts: Vec<_> = r.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-    if r.is_absolute() { r.to_string_lossy().into_owned() } else { parts.join("/") }
+    if r.is_absolute() {
+        r.to_string_lossy().into_owned()
+    } else if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    }
 }
 
 pub fn build_command(kind: BuildKind, deck: &Deck, root: &Path, env: &Env, settings: &CourseSettings) -> String {
@@ -37,7 +43,7 @@ pub fn build_command(kind: BuildKind, deck: &Deck, root: &Path, env: &Env, setti
     if let Some(t) = setting.as_deref().filter(|t| !t.trim().is_empty()) {
         return t.replace("{deckdir}", &dir);
     }
-    if env.has_heavy {
+    if env.has_heavy && env.has_makefile {
         return format!("toolkit/tools/heavy.sh make -C {dir} {word}");
     }
     if env.has_make && env.has_makefile {
@@ -126,6 +132,22 @@ mod tests {
         // make exists but no Makefile -> npx
         let no_mf = Env { has_heavy: false, has_make: true, has_makefile: false };
         assert!(build_command(BuildKind::Html, &d, root, &no_mf, &s).starts_with("npx "));
+    }
+
+    #[test]
+    fn deck_folder_equal_to_root_is_dot() {
+        let root = Path::new("/c");
+        let d = Deck { name: "w1".into(), folder: root.to_path_buf(), group: "g".into(), markdown: Some(root.join("w1.md")), pdf_file: None };
+        let e = Env { has_heavy: false, has_make: true, has_makefile: true };
+        assert_eq!(build_command(BuildKind::Html, &d, root, &e, &CourseSettings::default()), "make -C '.' html");
+    }
+
+    #[test]
+    fn heavy_without_makefile_falls_to_npx() {
+        let root = Path::new("/c");
+        let e = Env { has_heavy: true, has_make: true, has_makefile: false };
+        let c = build_command(BuildKind::Html, &deck(root), root, &e, &CourseSettings::default());
+        assert!(c.starts_with("npx --yes @marp-team/marp-cli "), "{c}");
     }
 
     #[test]
