@@ -1,13 +1,13 @@
 //! The app-wide build queue: one worker thread, FIFO, a job equal to a waiting one is dropped.
 //! Exit code 75 means "machine busy": the job waits and runs again (as Swift `BuildRunner`).
 
-use mpluscode_core::BuildKind;
+use mpluscode_core::{BuildKind, Deck};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Exit code of a build that found the machine busy.
 pub const BUSY_EXIT: i32 = 75;
@@ -31,6 +31,11 @@ fn failure_message(code: i32, no_browser: bool) -> String {
     };
     format!("build failed (exit {code}){hint}")
 }
+
+/// A cancelled build's process group gets SIGTERM, then SIGKILL after this long.
+pub const KILL_GRACE: Duration = Duration::from_secs(2);
+/// Shutdown waits this long for the running build to stop, then leaves it.
+pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
 
 /// After a build's process ends, its remaining output is read for at most this long.
 pub const OUTPUT_GRACE: Duration = Duration::from_secs(2);
@@ -57,6 +62,12 @@ pub struct BuildJob {
     pub args: Vec<String>,
     /// Extra environment (PATH of the login shell on Unix).
     pub env: Vec<(String, String)>,
+    /// An automatic build: skipped when this deck's output is fresh when the job starts (it
+    /// may have been built meanwhile). `None`: always runs (manual Rebuild).
+    pub skip_if_fresh: Option<Deck>,
+    /// Windows: the command that stops the build's process tree inside WSL (its group, from
+    /// the pidfile the wrapped build writes). Unix kills the process group directly.
+    pub cancel: Option<(String, Vec<String>)>,
 }
 
 impl BuildJob {
@@ -65,9 +76,10 @@ impl BuildJob {
     }
 }
 
-/// Runs one attempt of a job; output goes to `log`. `Ok(None)`: ended without an exit code.
+/// Runs one attempt of a job; output goes to `log`. `Ok(None)`: ended without an exit code
+/// (or not started: `cancelled` was already true).
 pub trait BuildRunner: Send + Sync + 'static {
-    fn run(&self, job: &BuildJob, log: &dyn Fn(&str)) -> io::Result<Option<i32>>;
+    fn run(&self, job: &BuildJob, log: &dyn Fn(&str), cancelled: &dyn Fn() -> bool) -> io::Result<Option<i32>>;
     /// Stops the running attempt, if any.
     fn cancel(&self) {}
 }
@@ -195,16 +207,23 @@ impl BuildQueue {
         self.shared.log.text()
     }
 
-    /// Ends the worker (the running attempt is cancelled).
+    /// Ends the worker (the running attempt is cancelled). Waits at most `SHUTDOWN_WAIT` for
+    /// the running build to stop, then leaves it: app quit never hangs on a build.
     pub fn shutdown(&self) {
         self.clear();
-        {
+        let idle = {
             let mut q = self.shared.q.lock().unwrap();
             q.stop = true;
             self.shared.cv.notify_all();
-        }
+            let (q, _) = self.shared.cv.wait_timeout_while(q, SHUTDOWN_WAIT, |q| q.running).unwrap();
+            !q.running
+        };
         if let Some(h) = self.worker.lock().unwrap().take() {
-            let _ = h.join();
+            if idle {
+                let _ = h.join();
+            } else {
+                eprintln!("M+Code: a build did not stop within {SHUTDOWN_WAIT:?}; leaving it");
+            }
         }
     }
 }
@@ -244,12 +263,20 @@ impl Shared {
     fn run_job(&self, job: &BuildJob, gen: u64) -> (BuildState, String) {
         let mut retries = 0;
         loop {
+            // Automatic builds: built meanwhile (by the other job, the agent, a terminal)?
+            if job.skip_if_fresh.as_ref().is_some_and(|d| !mpluscode_core::output_stale(d, job.kind)) {
+                return (BuildState::Ok, "up to date".into());
+            }
             (self.status)(job, BuildState::Running, "");
             let no_browser = std::cell::Cell::new(false);
-            let res = self.runner.run(job, &|s| {
-                no_browser.set(no_browser.get() || s.contains(NO_BROWSER));
-                self.log.push(s)
-            });
+            let res = self.runner.run(
+                job,
+                &|s| {
+                    no_browser.set(no_browser.get() || s.contains(NO_BROWSER));
+                    self.log.push(s)
+                },
+                &|| self.cancelled(gen),
+            );
             if self.cancelled(gen) {
                 return (BuildState::Failed, "cancelled".into());
             }
@@ -319,7 +346,7 @@ mod tests {
         }
     }
     impl BuildRunner for Fake {
-        fn run(&self, job: &BuildJob, log: &dyn Fn(&str)) -> io::Result<Option<i32>> {
+        fn run(&self, job: &BuildJob, log: &dyn Fn(&str), _cancelled: &dyn Fn() -> bool) -> io::Result<Option<i32>> {
             let mut g = self.gate.lock().unwrap();
             while *g {
                 g = self.gate_cv.wait(g).unwrap();
@@ -333,7 +360,7 @@ mod tests {
     }
 
     fn job(deck: usize, kind: BuildKind) -> BuildJob {
-        BuildJob { epoch: 1, deck_index: deck, kind, program: "x".into(), args: vec![], env: vec![] }
+        BuildJob { epoch: 1, deck_index: deck, kind, program: "x".into(), args: vec![], env: vec![], skip_if_fresh: None, cancel: None }
     }
 
     fn queue(runner: Arc<Fake>, delay: Duration) -> (BuildQueue, Seen) {
@@ -384,7 +411,7 @@ mod tests {
     /// Prints `text` and exits with `code`.
     struct Says(i32, &'static str);
     impl BuildRunner for Says {
-        fn run(&self, _job: &BuildJob, log: &dyn Fn(&str)) -> io::Result<Option<i32>> {
+        fn run(&self, _job: &BuildJob, log: &dyn Fn(&str), _cancelled: &dyn Fn() -> bool) -> io::Result<Option<i32>> {
             log(self.1);
             Ok(Some(self.0))
         }
@@ -466,6 +493,105 @@ mod tests {
         assert!(log.text().ends_with("ééééé"));
     }
 
+    /// Automatic builds check staleness again when they start: an output built meanwhile (by
+    /// the other job, the agent, a terminal) is not built twice. Manual Rebuild always builds.
+    #[test]
+    fn automatic_jobs_skip_outputs_that_are_fresh_when_they_start() {
+        use std::fs::{File, FileTimes};
+        let d = tempfile::tempdir().unwrap();
+        let deck = Deck { name: "d".into(), folder: d.path().to_path_buf(), group: "g".into(), markdown: Some(d.path().join("d.md")), pdf_file: None };
+        std::fs::write(d.path().join("d.md"), "# A").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        File::options().write(true).open(d.path().join("d.md")).unwrap().set_times(FileTimes::new().set_modified(old)).unwrap();
+        std::fs::write(deck.pdf(), "%PDF").unwrap(); // fresh; the html is missing
+        let fake = Fake::new(&[], false);
+        let (q, seen) = queue(fake.clone(), Duration::from_millis(1));
+        let auto = |kind| BuildJob { skip_if_fresh: Some(deck.clone()), ..job(0, kind) };
+        q.enqueue(auto(BuildKind::Pdf));
+        q.enqueue(auto(BuildKind::Html));
+        assert!(q.wait_idle(Duration::from_secs(5)));
+        assert_eq!(*fake.runs.lock().unwrap(), [(0, BuildKind::Html)]);
+        let pdf: Vec<(BuildState, String)> = seen.lock().unwrap().iter().filter(|s| s.1 == BuildKind::Pdf).map(|s| (s.2, s.3.clone())).collect();
+        assert_eq!(pdf, [(BuildState::Queued, String::new()), (BuildState::Ok, "up to date".to_string())]);
+        // Manual: builds even though the pdf is fresh.
+        q.enqueue(job(0, BuildKind::Pdf));
+        assert!(q.wait_idle(Duration::from_secs(5)));
+        assert_eq!(*fake.runs.lock().unwrap(), [(0, BuildKind::Html), (0, BuildKind::Pdf)]);
+    }
+
+    /// Ignores cancel and runs for `0` (a build stuck in uninterruptible I/O, say).
+    struct Stuck(Duration);
+    impl BuildRunner for Stuck {
+        fn run(&self, _job: &BuildJob, _log: &dyn Fn(&str), _cancelled: &dyn Fn() -> bool) -> io::Result<Option<i32>> {
+            std::thread::sleep(self.0);
+            Ok(Some(0))
+        }
+    }
+
+    /// App quit or a course switch must not hang on a build that does not stop.
+    #[test]
+    fn shutdown_gives_up_on_a_build_that_does_not_stop() {
+        let q = BuildQueue::new(Arc::new(Stuck(Duration::from_secs(20))), Duration::from_millis(1), Arc::new(|_, _, _| {}));
+        q.enqueue(job(0, BuildKind::Pdf));
+        let t = Instant::now();
+        while !q.shared.q.lock().unwrap().running && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let t = Instant::now();
+        q.shutdown();
+        let took = t.elapsed();
+        assert!(took < SHUTDOWN_WAIT + Duration::from_secs(1), "shutdown took {took:?}");
+    }
+
+    /// A cancel between the queue taking the job and the process starting: nothing starts.
+    #[cfg(unix)]
+    #[test]
+    fn process_runner_starts_nothing_once_cancelled() {
+        let d = tempfile::tempdir().unwrap();
+        let marker = d.path().join("ran");
+        let r = ProcessRunner::default();
+        let mut j = job(0, BuildKind::Pdf);
+        j.program = "sh".into();
+        j.args = vec!["-c".into(), format!("touch '{}'", marker.display())];
+        assert_eq!(r.run(&j, &|_| {}, &|| true).unwrap(), None);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!marker.exists(), "the build ran after it was cancelled");
+    }
+
+    /// A build that ignores SIGTERM (a Makefile with a trap, a stuck tool) is killed with
+    /// its whole process group after the grace period.
+    #[cfg(unix)]
+    #[test]
+    fn process_runner_cancel_kills_a_build_that_ignores_term() {
+        let r = Arc::new(ProcessRunner::default());
+        let mut j = job(0, BuildKind::Pdf);
+        j.program = "sh".into();
+        j.args = vec!["-c".into(), "trap '' TERM; echo PGID=$$; sleep 30 & sleep 30; wait".into()];
+        let out = Arc::new(Mutex::new(String::new()));
+        let (r2, o2) = (r.clone(), out.clone());
+        let h = std::thread::spawn(move || {
+            let t = Instant::now();
+            let res = r2.run(&j, &|s| o2.lock().unwrap().push_str(s), &|| false);
+            (res.unwrap(), t.elapsed())
+        });
+        let t = Instant::now();
+        while !out.lock().unwrap().contains("PGID=") && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let pgid: i32 = out.lock().unwrap().split("PGID=").nth(1).unwrap().trim().parse().unwrap();
+        let t = Instant::now();
+        r.cancel();
+        while !h.is_finished() && t.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(h.is_finished(), "the build still runs {:?} after cancel", t.elapsed());
+        let (_code, _) = h.join().unwrap();
+        assert!(t.elapsed() < KILL_GRACE + Duration::from_secs(2), "cancel took {:?}", t.elapsed());
+        // SAFETY: signal 0 only checks whether the group still exists.
+        assert_eq!(unsafe { libc::kill(-pgid, 0) }, -1, "processes of the build group survived");
+    }
+
     #[cfg(unix)]
     #[test]
     fn process_runner_captures_output_and_code() {
@@ -474,7 +600,7 @@ mod tests {
         j.program = "sh".into();
         j.args = vec!["-c".into(), "echo out; echo err >&2; exit 75".into()];
         let out = Mutex::new(String::new());
-        let code = r.run(&j, &|s| out.lock().unwrap().push_str(s)).unwrap();
+        let code = r.run(&j, &|s| out.lock().unwrap().push_str(s), &|| false).unwrap();
         assert_eq!(code, Some(75));
         let out = out.into_inner().unwrap();
         assert!(out.contains("out") && out.contains("err"), "{out}");
@@ -492,7 +618,7 @@ mod tests {
         j.args = vec!["-c".into(), "sleep 8 & echo built; exit 0".into()];
         let out = Mutex::new(String::new());
         let t = Instant::now();
-        let code = r.run(&j, &|s| out.lock().unwrap().push_str(s)).unwrap();
+        let code = r.run(&j, &|s| out.lock().unwrap().push_str(s), &|| false).unwrap();
         let took = t.elapsed();
         assert_eq!(code, Some(0));
         assert!(out.into_inner().unwrap().contains("built"));
@@ -500,14 +626,44 @@ mod tests {
     }
 }
 
+/// What `cancel` needs to know about the running attempt.
+#[derive(Default)]
+struct RunSlot {
+    pid: Option<u32>,
+    /// Windows: stops the build's tree inside WSL (`BuildJob::cancel`).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    wsl_cancel: Option<(String, Vec<String>)>,
+    /// When `cancel` sent SIGTERM (the run escalates to SIGKILL after `KILL_GRACE`).
+    term_at: Option<Instant>,
+}
+
 /// Runs a job as a child process (its own process group on Unix, so cancel stops it all).
+///
+/// Cancel is race-free: the process is started and its PID stored under one lock, after a
+/// last `cancelled()` check, and `cancel` takes the same lock. Unix: SIGTERM to the group,
+/// SIGKILL after `KILL_GRACE`, and the group's survivors are killed once the build's own
+/// process has ended. Windows: the build runs inside WSL in its own process group (see
+/// `mpluscode_core::wsl_build_command`); cancel runs the job's WSL kill command (TERM, then
+/// KILL after 2 s, inside WSL) and ends the Windows-side `wsl.exe` with `taskkill /T /F`.
 #[derive(Default)]
 pub struct ProcessRunner {
-    pid: Mutex<Option<u32>>,
+    slot: Mutex<RunSlot>,
+}
+
+#[cfg(unix)]
+fn kill_group(pgid: u32, sig: i32) {
+    if let Ok(p) = i32::try_from(pgid) {
+        if p > 1 {
+            // SAFETY: plain syscall; the group is the build's own (process_group(0)).
+            unsafe {
+                libc::kill(-p, sig);
+            }
+        }
+    }
 }
 
 impl BuildRunner for ProcessRunner {
-    fn run(&self, job: &BuildJob, log: &dyn Fn(&str)) -> io::Result<Option<i32>> {
+    fn run(&self, job: &BuildJob, log: &dyn Fn(&str), cancelled: &dyn Fn() -> bool) -> io::Result<Option<i32>> {
         use std::io::BufRead;
         use std::process::{Command, Stdio};
         let mut cmd = Command::new(&job.program);
@@ -525,8 +681,18 @@ impl BuildRunner for ProcessRunner {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
-        let mut child = cmd.spawn()?;
-        *self.pid.lock().unwrap() = Some(child.id());
+        let (mut child, pid) = {
+            let mut slot = self.slot.lock().unwrap();
+            if cancelled() {
+                return Ok(None);
+            }
+            let child = cmd.spawn()?;
+            let pid = child.id();
+            *slot = RunSlot { pid: Some(pid), wsl_cancel: job.cancel.clone(), term_at: None };
+            (child, pid)
+        };
+        #[cfg(not(unix))]
+        let _ = pid;
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         let pipes: Vec<Box<dyn io::Read + Send>> = [
             child.stdout.take().map(|p| Box::new(p) as Box<dyn io::Read + Send>),
@@ -552,51 +718,98 @@ impl BuildRunner for ProcessRunner {
         drop(tx);
         // Log while the build runs. Once its own process has ended, take the rest of the
         // output for at most OUTPUT_GRACE: a process it started in the background (a Chrome
-        // helper, a server from a Makefile) inherits the pipes and may keep them open.
-        let mut ended: Option<(io::Result<std::process::ExitStatus>, std::time::Instant)> = None;
+        // helper, a server from a Makefile) inherits the pipes and may keep them open. The
+        // loop never blocks on the child: a cancel escalates even when the pipes are closed.
+        let mut ended: Option<(io::Result<std::process::ExitStatus>, Instant)> = None;
+        let mut pipes_open = true;
+        #[cfg(unix)]
+        let mut killed = false;
         loop {
-            match rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(chunk) => log(&chunk),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            if pipes_open {
+                match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(chunk) => log(&chunk),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => pipes_open = false,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(50));
             }
             if ended.is_none() {
                 match child.try_wait() {
                     Ok(None) => {}
-                    Ok(Some(st)) => ended = Some((Ok(st), std::time::Instant::now())),
-                    Err(e) => ended = Some((Err(e), std::time::Instant::now())),
+                    Ok(Some(st)) => ended = Some((Ok(st), Instant::now())),
+                    Err(e) => ended = Some((Err(e), Instant::now())),
                 }
             }
-            if ended.as_ref().is_some_and(|(_, at)| at.elapsed() >= OUTPUT_GRACE) {
-                break;
+            let term_at = self.slot.lock().unwrap().term_at;
+            if let Some(at) = term_at {
+                #[cfg(unix)]
+                if ended.is_some() {
+                    // Cancelled and its own process is gone: the rest of its group goes too.
+                    kill_group(pid, libc::SIGKILL);
+                    break;
+                } else if !killed && at.elapsed() >= KILL_GRACE {
+                    kill_group(pid, libc::SIGKILL);
+                    killed = true;
+                }
+                #[cfg(not(unix))]
+                let _ = at;
+            }
+            if let Some((_, at)) = &ended {
+                if !pipes_open || at.elapsed() >= OUTPUT_GRACE {
+                    break;
+                }
             }
         }
-        // Pipes closed before the process ended: wait for it.
+        *self.slot.lock().unwrap() = RunSlot::default();
+        while let Ok(chunk) = rx.try_recv() {
+            log(&chunk);
+        }
         let status = match ended {
             Some((st, _)) => st,
             None => child.wait(),
         };
-        *self.pid.lock().unwrap() = None;
-        while let Ok(chunk) = rx.try_recv() {
-            log(&chunk);
-        }
         Ok(status?.code())
     }
 
     fn cancel(&self) {
-        let Some(pid) = *self.pid.lock().unwrap() else { return };
-        #[cfg(unix)]
-        // SAFETY: plain syscall; the group is the build's own (process_group(0)).
-        unsafe {
-            libc::kill(-(pid as i32), libc::SIGTERM);
+        let mut slot = self.slot.lock().unwrap();
+        let Some(pid) = slot.pid else { return };
+        if slot.term_at.is_some() {
+            return;
         }
+        slot.term_at = Some(Instant::now());
+        #[cfg(unix)]
+        kill_group(pid, libc::SIGTERM);
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
-            let _ = std::process::Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/T", "/F"])
-                .creation_flags(0x0800_0000)
-                .status();
+            let wsl = slot.wsl_cancel.clone();
+            std::thread::spawn(move || {
+                use std::os::windows::process::CommandExt;
+                // First the Linux-side tree (wsl.exe ending does not end it), bounded.
+                if let Some((program, args)) = wsl {
+                    let child = std::process::Command::new(program)
+                        .args(args)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .creation_flags(0x0800_0000)
+                        .spawn();
+                    if let Ok(mut c) = child {
+                        let t = Instant::now();
+                        while matches!(c.try_wait(), Ok(None)) && t.elapsed() < KILL_GRACE + Duration::from_secs(3) {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        let _ = c.kill();
+                    }
+                }
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .creation_flags(0x0800_0000)
+                    .status();
+            });
         }
+        #[cfg(not(any(unix, windows)))]
+        let _ = pid;
     }
 }

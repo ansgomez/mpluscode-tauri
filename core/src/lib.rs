@@ -19,8 +19,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use navigation::{html_fragment, most_visible_page, page_index_for_slide, slide_for_page_index, slide_from_fragment};
 pub use slides::{changed_slides, parse_slides, Slide};
-pub use staleness::{stale_kinds, BuildKind};
-pub use build::{build_command, wrap_command, Env, Platform};
+pub use staleness::{output_stale, stale_kinds, BuildKind};
+pub use build::{build_command, wrap_command, wsl_build_command, Argv, Env, Platform, WSL_GROUP_SCRIPT, WSL_KILL_SCRIPT};
 pub use settings::{AgentKind, CourseSettings, SettingsStore, DEFAULT_CLAUDE_COMMAND};
 pub use shell::sh_quote;
 pub use wsl::{distro_of, effective_distro, from_wsl, is_wsl_unc, to_wsl};

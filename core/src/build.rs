@@ -76,6 +76,36 @@ pub fn wrap_command(cmd: &str, cwd: &Path, platform: Platform, distro: Option<&s
     }
 }
 
+/// A program and its arguments.
+pub type Argv = (String, Vec<String>);
+
+/// Bash run by `wsl.exe -e bash -c`, `$0` the pidfile, `$1` the build command: the build runs
+/// as a job (`set -m`: its own process group) whose group id goes to the pidfile; the exit
+/// code passes through and the pidfile is removed at the end.
+pub const WSL_GROUP_SCRIPT: &str = r#"set -m; bash -lc "$1" & p=$!; echo "$p" > "$0"; wait "$p"; r=$?; rm -f "$0"; exit "$r""#;
+
+/// Bash run by `wsl.exe -e bash -c`, `$0` the pidfile: TERM to the build's group, KILL after
+/// 2 s, pidfile removed. Waits up to 2 s for a pidfile not yet written.
+pub const WSL_KILL_SCRIPT: &str = r#"i=0; while [ ! -s "$0" ] && [ "$i" -lt 10 ]; do sleep 0.2; i=$((i+1)); done; p=$(cat "$0" 2>/dev/null); [ -n "$p" ] || exit 0; kill -TERM -- "-$p" 2>/dev/null; i=0; while [ "$i" -lt 10 ] && kill -0 -- "-$p" 2>/dev/null; do sleep 0.2; i=$((i+1)); done; kill -KILL -- "-$p" 2>/dev/null; rm -f "$0"; exit 0"#;
+
+/// Windows: the build (`wrap_command`) in its own process group inside WSL, writing its group
+/// id to `pidfile` (a Linux path), and the command that stops that group on cancel. Ending
+/// `wsl.exe` on the Windows side does not end the Linux processes.
+pub fn wsl_build_command(cmd: &str, cwd: &Path, distro: Option<&str>, pidfile: &str) -> (Argv, Argv) {
+    let (program, mut args) = wrap_command(cmd, cwd, Platform::Windows, distro);
+    // `... -e bash -lc <cmd>` becomes `... -e bash -c <group script> <pidfile> <cmd>`.
+    let n = args.len();
+    debug_assert_eq!(&args[n - 3..n - 1], ["bash", "-lc"]);
+    args.truncate(n - 2);
+    args.extend(["-c".to_string(), WSL_GROUP_SCRIPT.to_string(), pidfile.to_string(), cmd.to_string()]);
+    let mut cancel = Vec::new();
+    if let Some(d) = effective_distro(distro, cwd) {
+        cancel.extend(["-d".to_string(), d]);
+    }
+    cancel.extend(["-e", "bash", "-c", WSL_KILL_SCRIPT, pidfile].map(String::from));
+    ((program, args), ("wsl.exe".into(), cancel))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,5 +248,59 @@ mod tests {
     fn wrap_windows_untranslatable_falls_back() {
         let (_, a) = wrap_command("x", Path::new(r"\\server\share"), Platform::Windows, None);
         assert_eq!(a[1], r"\\server\share");
+    }
+
+    #[test]
+    fn wsl_build_runs_in_its_own_group_and_can_be_stopped() {
+        let root = Path::new(r"\\wsl.localhost\Debian\home\u\kurs");
+        let ((p, a), (cp, ca)) = wsl_build_command("make html", root, None, "/tmp/mpluscode-build-ab12.pid");
+        assert_eq!(p, "wsl.exe");
+        assert_eq!(a, ["-d", "Debian", "--cd", "/home/u/kurs", "-e", "bash", "-c", WSL_GROUP_SCRIPT, "/tmp/mpluscode-build-ab12.pid", "make html"]);
+        assert_eq!(cp, "wsl.exe");
+        assert_eq!(ca, ["-d", "Debian", "-e", "bash", "-c", WSL_KILL_SCRIPT, "/tmp/mpluscode-build-ab12.pid"]);
+        let (_, (_, ca)) = wsl_build_command("x", Path::new(r"C:\k"), None, "/tmp/p");
+        assert_eq!(ca[0], "-e", "no distro: the default one");
+    }
+
+    /// The two scripts work in bash (here on Unix as inside WSL): the exit code passes through,
+    /// and the kill script ends a build that ignores TERM, with its children.
+    #[cfg(unix)]
+    #[test]
+    fn wsl_group_and_kill_scripts_work_in_bash() {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+        let d = std::env::temp_dir().join(format!("mpc-wsl-test-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let pidfile = d.join("b.pid").to_string_lossy().into_owned();
+        let code = Command::new("bash").args(["-c", WSL_GROUP_SCRIPT, &pidfile, "exit 75"]).status().unwrap().code();
+        assert_eq!(code, Some(75));
+        assert!(!Path::new(&pidfile).exists(), "pidfile left behind");
+
+        let mut child = Command::new("bash").args(["-c", WSL_GROUP_SCRIPT, &pidfile, "trap '' TERM; sleep 30 & sleep 30; wait"]).spawn().unwrap();
+        let t = Instant::now();
+        while !std::fs::read_to_string(&pidfile).is_ok_and(|s| !s.trim().is_empty()) && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pgid: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let t = Instant::now();
+        assert!(Command::new("bash").args(["-c", WSL_KILL_SCRIPT, &pidfile]).status().unwrap().success());
+        let mut gone = false;
+        while t.elapsed() < Duration::from_secs(6) {
+            if child.try_wait().unwrap().is_some() {
+                gone = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !gone {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+        assert!(gone, "the build still runs");
+        let alive = Command::new("kill").args(["-0", "--", &format!("-{pgid}")]).status().unwrap().success();
+        assert!(!alive, "the build's group survived");
+        assert!(!Path::new(&pidfile).exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

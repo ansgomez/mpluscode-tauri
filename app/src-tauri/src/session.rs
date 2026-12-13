@@ -8,7 +8,7 @@ use crate::state::{AgentObserver, AppState};
 use crate::watch::{relative, Debouncer, Hit, PathsFn, Watcher, WatchMap, POLL_INTERVAL};
 use mpluscode_core::{
     build_command, changed_files, context_line, course_root, effective_distro, first_changed_slide, is_wsl_unc, open_course,
-    parse_slides, pdf_projects, scan_tree, stale_kinds, style_guide, to_wsl, wrap_command, BuildKind, Course,
+    parse_slides, pdf_projects, scan_tree, stale_kinds, style_guide, to_wsl, wrap_command, wsl_build_command, BuildKind, Course,
     CourseKind, CourseSettings, Env, HookEvent, Platform, SettingsStore, TreeState, TurnContext,
 };
 use serde::Serialize;
@@ -643,14 +643,23 @@ impl Session {
             has_make,
         };
         let cmd = build_command(kind, deck, &course.root, &env, &settings);
-        let (program, args) = wrap_command(&cmd, &course.root, self.cfg.platform, settings.wsl_distro.as_deref());
+        let ((program, args), cancel) = match self.cfg.platform {
+            Platform::Unix => (wrap_command(&cmd, &course.root, Platform::Unix, None), None),
+            // Its own process group inside WSL, its id in a per-job pidfile: cancel stops the
+            // Linux-side tree, which ending wsl.exe does not.
+            Platform::Windows => {
+                let pidfile = format!("/tmp/mpluscode-build-{}.pid", agent::new_token());
+                let (run, stop) = wsl_build_command(&cmd, &course.root, settings.wsl_distro.as_deref(), &pidfile);
+                (run, Some(stop))
+            }
+        };
         let mut env = vec![];
         if self.cfg.platform == Platform::Unix && self.cfg.login_path {
             if let Some(p) = agent::user_path() {
                 env.push(("PATH".to_string(), p));
             }
         }
-        Some(BuildJob { epoch, deck_index, kind, program, args, env })
+        Some(BuildJob { epoch, deck_index, kind, program, args, env, skip_if_fresh: None, cancel })
     }
 
     /// Queues the stale outputs of deck `i`.
@@ -658,7 +667,9 @@ impl Session {
         let deck = self.st().course.as_ref().and_then(|c| c.decks.get(i).cloned());
         let Some(deck) = deck else { return };
         for kind in stale_kinds(&deck) {
-            if let Some(j) = self.job(i, kind) {
+            if let Some(mut j) = self.job(i, kind) {
+                // Checked again when the job starts: it may be built by then.
+                j.skip_if_fresh = Some(deck.clone());
                 self.builds.enqueue(j);
             }
         }
@@ -1080,11 +1091,13 @@ mod tests {
         }
     }
 
+    /// Deck, kind, arguments and the whole job of each run.
+    type Run = (usize, BuildKind, Vec<String>, BuildJob);
     #[derive(Default)]
-    struct Runs(Mutex<Vec<(usize, BuildKind, Vec<String>)>>);
+    struct Runs(Mutex<Vec<Run>>);
     impl BuildRunner for Runs {
-        fn run(&self, job: &BuildJob, _log: &dyn Fn(&str)) -> io::Result<Option<i32>> {
-            self.0.lock().unwrap().push((job.deck_index, job.kind, job.args.clone()));
+        fn run(&self, job: &BuildJob, _log: &dyn Fn(&str), _cancelled: &dyn Fn() -> bool) -> io::Result<Option<i32>> {
+            self.0.lock().unwrap().push((job.deck_index, job.kind, job.args.clone(), job.clone()));
             Ok(Some(0))
         }
     }
@@ -1255,6 +1268,48 @@ mod tests {
         assert!(fx.runs.kinds().is_empty());
     }
 
+    /// Automatic builds carry their deck so the queue re-checks staleness when they start;
+    /// manual Rebuild jobs do not (they always build).
+    #[test]
+    fn automatic_builds_recheck_staleness_manual_rebuild_always_builds() {
+        let fx = marp_fixture();
+        let root = fx.root();
+        fx.s.open_folder(&root).unwrap();
+        fs::write(root.join("l/b/b.md"), "# changed\n").unwrap();
+        fx.s.select(Some(1), None).unwrap();
+        assert!(fx.s.wait_builds(Duration::from_secs(5)));
+        let auto: Vec<(BuildKind, bool)> = fx.runs.0.lock().unwrap().iter().map(|r| (r.1, r.3.skip_if_fresh.is_some())).collect();
+        assert_eq!(auto, [(BuildKind::Pdf, true), (BuildKind::Html, true)]);
+        fx.runs.0.lock().unwrap().clear();
+        fx.s.rebuild(1).unwrap();
+        assert!(fx.s.wait_builds(Duration::from_secs(5)));
+        let manual: Vec<(BuildKind, bool)> = fx.runs.0.lock().unwrap().iter().map(|r| (r.1, r.3.skip_if_fresh.is_some())).collect();
+        assert_eq!(manual, [(BuildKind::Pdf, false), (BuildKind::Html, false)]);
+    }
+
+    /// Windows: builds run in their own process group inside WSL, and a cancel can stop it.
+    #[test]
+    fn windows_builds_run_in_a_wsl_process_group() {
+        let fx = marp_fixture_with(|c| c.platform = Platform::Windows);
+        let root = fx.root();
+        fx.s.open_folder(&root).unwrap();
+        fx.s.rebuild(0).unwrap();
+        assert!(fx.s.wait_builds(Duration::from_secs(5)));
+        let runs = fx.runs.0.lock().unwrap();
+        assert_eq!(runs.len(), 2);
+        let (a, b) = (&runs[0].3, &runs[1].3);
+        assert_eq!(a.program, "wsl.exe");
+        assert!(a.args.iter().any(|x| x == mpluscode_core::WSL_GROUP_SCRIPT), "{:?}", a.args);
+        let pidfile = &a.args[a.args.len() - 2];
+        assert!(pidfile.starts_with("/tmp/mpluscode-build-") && pidfile.ends_with(".pid"), "{pidfile}");
+        let (cp, ca) = a.cancel.clone().expect("no WSL cancel command");
+        assert_eq!(cp, "wsl.exe");
+        assert_eq!(ca.last(), Some(pidfile));
+        assert!(ca.iter().any(|x| x == mpluscode_core::WSL_KILL_SCRIPT));
+        // Each job has its own pidfile.
+        assert_ne!(&b.args[b.args.len() - 2], pidfile);
+    }
+
     #[test]
     fn stopped_without_open_turn_rebuilds_stale_only() {
         let fx = marp_fixture();
@@ -1407,6 +1462,9 @@ mod tests {
         while fx.scans() < 1 && t.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(5));
         }
+        // The count goes up when the baseline scan starts: let it finish (and be stored) before
+        // the edit, or the baseline holds the edit (a flaky empty turn).
+        std::thread::sleep(Duration::from_millis(200));
         fs::write(root.join("l/a/a.md"), DECK.replace("# Two", "# 2")).unwrap();
         fx.s.files_changed(vec!["l/a/a.md".into()]);
         fx.rec.wait_for("fallback turn end", |e| e.iter().any(|e| matches!(e, AppEvent::TurnEnded(_))));

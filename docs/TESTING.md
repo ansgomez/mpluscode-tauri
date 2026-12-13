@@ -39,6 +39,8 @@ Run this on a fresh install of a release build. Automated tests cover the logic;
 
 - [ ] A deck folder named `a $HOME b` builds (Windows: inside WSL too), and the output lands in that folder.
 - [ ] A deck file named `slides.MD` (upper case) builds on Linux and inside WSL.
+- [ ] Cancel stops the whole build. Set a deck's PDF build command to `trap '' TERM; sleep 300`, start a build, then open another course (or quit the app). Within about 3 s no `sleep 300` is left (`ps -ef | grep 'sleep 300'`; on Windows run it inside WSL: the build runs there in its own process group, with its group id in `/tmp/mpluscode-build-*.pid`, and cancel runs `kill -TERM`, then `kill -KILL` after 2 s, on that group). Quitting never hangs longer than about 3 s.
+- [ ] An automatic build whose output was rebuilt meanwhile (for example from a terminal) is skipped with "up to date"; Rebuild always builds.
 
 ## Security checks before going public
 

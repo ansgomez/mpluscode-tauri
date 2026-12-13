@@ -47,6 +47,15 @@ fn is_stale(deck: &Deck, output: &Path) -> bool {
     any_newer(&deck.folder.join("figures"), out)
 }
 
+/// The `kind` output of `deck` is missing or stale (false for PDF-only entries).
+pub fn output_stale(deck: &Deck, kind: BuildKind) -> bool {
+    match kind {
+        _ if deck.is_pdf_only() => false,
+        BuildKind::Pdf => is_stale(deck, &deck.pdf()),
+        BuildKind::Html => is_stale(deck, &deck.html()),
+    }
+}
+
 /// The outputs of `deck` that are missing or stale, pdf first. Empty for PDF-only entries.
 pub fn stale_kinds(deck: &Deck) -> Vec<BuildKind> {
     if deck.is_pdf_only() {
