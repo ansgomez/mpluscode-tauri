@@ -20,6 +20,9 @@ fn is_blank(s: &str) -> bool {
 /// Splits Markdown into slides on `---` lines, ignoring front matter, fenced code
 /// blocks and HTML comments.
 pub fn parse_slides(markdown: &str) -> Vec<Slide> {
+    // One leading UTF-8 BOM (Windows editors), as discovery: else the front matter opener is
+    // not seen and every slide number is one too high.
+    let markdown = markdown.strip_prefix('\u{feff}').unwrap_or(markdown);
     let lines: Vec<&str> = markdown
         .split('\n')
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
@@ -220,6 +223,16 @@ mod tests {
         let s = parse_slides("---\nmarp: true\n---\n# A\n\n---\n\n## B\n");
         assert_eq!(titles(&s), ["A", "B"]);
         assert_eq!(s.iter().map(|x| x.number).collect::<Vec<_>>(), [1, 2]);
+    }
+
+    #[test]
+    fn utf8_bom_before_front_matter_is_ignored() {
+        // Windows editors write a BOM; slide 1 must still be the first real slide (as the PDF).
+        let s = parse_slides("\u{feff}---\nmarp: true\n---\n# A\n\n---\n\n## B\n");
+        assert_eq!(titles(&s), ["A", "B"]);
+        assert_eq!(s[0].number, 1);
+        // Only one BOM is stripped, and only at the start.
+        assert_eq!(titles(&parse_slides("\u{feff}# A\n---\n# B\n")), ["A", "B"]);
     }
 
     #[test]

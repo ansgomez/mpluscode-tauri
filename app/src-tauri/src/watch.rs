@@ -224,7 +224,7 @@ impl Watcher {
         Ok(Watcher { _inner: WatchImpl::Events(w) })
     }
 
-    /// Polls `targets` (files, and the direct entries of folders) every `interval`.
+    /// Polls `targets` (see `poll_snapshot`) every `interval`.
     pub fn poll(root: &Path, targets: Vec<PathBuf>, interval: Duration, on_paths: PathsFn) -> Watcher {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let s = stop.clone();
@@ -277,23 +277,42 @@ impl Drop for Poller {
     }
 }
 
-/// mtimes of `targets`: each file, and each folder's direct entries.
+/// mtimes of `targets`: each file, each folder's direct files, and every file under a
+/// `figures` folder (recursively: figures in subfolders count). Symlinks are not followed;
+/// folders the watch ignores (dot and underscore folders, `node_modules`) are skipped, as are
+/// `.DS_Store` files.
 pub fn poll_snapshot(targets: &[PathBuf]) -> BTreeMap<PathBuf, Option<SystemTime>> {
-    let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     let mut out = BTreeMap::new();
     for t in targets {
         if t.is_dir() {
-            for e in std::fs::read_dir(t).into_iter().flatten().flatten() {
-                let p = e.path();
-                if e.file_type().is_ok_and(|ft| ft.is_file()) {
-                    out.insert(p.clone(), mtime(&p));
-                }
-            }
+            walk_files(t, t.file_name().is_some_and(|n| n == "figures"), &mut out);
         } else if t.is_file() {
             out.insert(t.clone(), mtime(t));
         }
     }
     out
+}
+
+fn mtime(p: &Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+fn walk_files(dir: &Path, recursive: bool, out: &mut BTreeMap<PathBuf, Option<SystemTime>>) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        // `file_type` does not follow symlinks: a link (to a file, a folder or a loop) is skipped.
+        let Ok(ft) = e.file_type() else { continue };
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        let p = e.path();
+        if ft.is_dir() {
+            if recursive && !(name.starts_with('.') || name.starts_with('_') || name == "node_modules") {
+                walk_files(&p, true, out);
+            }
+        } else if ft.is_file() && name != ".DS_Store" {
+            let m = mtime(&p);
+            out.insert(p, m);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -401,6 +420,59 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(*seen.lock().unwrap(), ["out/b.pdf"]);
+    }
+
+    /// WSL folders are polled: a figure in a subfolder (`figures/plots/chart.svg`) must count,
+    /// added or removed; excluded folders and symlinks are not walked.
+    #[test]
+    fn poll_snapshot_walks_figure_subfolders() {
+        let d = tempfile::tempdir().unwrap();
+        let figs = d.path().join("figures");
+        std::fs::create_dir_all(figs.join("plots/deep")).unwrap();
+        std::fs::create_dir_all(figs.join(".cache")).unwrap();
+        std::fs::create_dir_all(figs.join("_tmp")).unwrap();
+        std::fs::create_dir_all(figs.join("node_modules")).unwrap();
+        std::fs::write(figs.join("top.png"), "1").unwrap();
+        std::fs::write(figs.join("plots/chart.svg"), "1").unwrap();
+        std::fs::write(figs.join("plots/deep/x.pdf"), "1").unwrap();
+        std::fs::write(figs.join(".cache/c"), "1").unwrap();
+        std::fs::write(figs.join("_tmp/t"), "1").unwrap();
+        std::fs::write(figs.join("node_modules/m"), "1").unwrap();
+        #[cfg(unix)]
+        {
+            let outside = d.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("o.png"), "1").unwrap();
+            std::os::unix::fs::symlink(&outside, figs.join("link")).unwrap();
+            std::os::unix::fs::symlink(&figs, figs.join("plots/loop")).unwrap();
+        }
+        let snap = poll_snapshot(std::slice::from_ref(&figs));
+        let keys: Vec<String> = snap.keys().map(|p| p.strip_prefix(&figs).unwrap().to_string_lossy().replace('\\', "/")).collect();
+        assert_eq!(keys, ["plots/chart.svg", "plots/deep/x.pdf", "top.png"]);
+        // A nested change, addition and removal show up as a difference.
+        std::fs::write(figs.join("plots/new.svg"), "2").unwrap();
+        std::fs::remove_file(figs.join("plots/deep/x.pdf")).unwrap();
+        let after = poll_snapshot(std::slice::from_ref(&figs));
+        assert!(after.contains_key(&figs.join("plots/new.svg")));
+        assert!(!after.contains_key(&figs.join("plots/deep/x.pdf")));
+    }
+
+    #[test]
+    fn poll_watcher_reports_nested_figure_changes() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().to_path_buf();
+        std::fs::create_dir_all(root.join("l/a/figures/plots")).unwrap();
+        std::fs::write(root.join("l/a/figures/plots/chart.svg"), "1").unwrap();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let s = seen.clone();
+        let _w = Watcher::poll(&root, vec![root.join("l/a/figures")], Duration::from_millis(50), Arc::new(move |p| s.lock().unwrap().extend(p)));
+        std::thread::sleep(Duration::from_millis(150));
+        std::fs::write(root.join("l/a/figures/plots/chart2.svg"), "2").unwrap();
+        let t = Instant::now();
+        while seen.lock().unwrap().is_empty() && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(*seen.lock().unwrap(), ["l/a/figures/plots/chart2.svg"]);
     }
 
     #[test]
