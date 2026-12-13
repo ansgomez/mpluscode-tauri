@@ -198,6 +198,30 @@ pub fn is_app_origin(origin: &str, app_origins: &[tauri::Url]) -> bool {
     tauri::Url::parse(origin).is_ok_and(|o| app_origins.iter().any(|a| crate::nav::same_origin(a, &o)))
 }
 
+/// The Content-Security-Policy of deck HTML documents. The deck may run its inline scripts and
+/// styles (Marp) and load local fonts, images and media; it may not fetch, post forms or embed
+/// frames, so it cannot send course files anywhere. Remote images stay allowed (decks embed
+/// them; a deck could encode data in an image URL: accepted risk). The deck's origin is opaque
+/// (sandbox without allow-same-origin), so `'self'` would match nothing: the scheme is named.
+pub const DECK_CSP: &str = "default-src 'none'; \
+script-src 'unsafe-inline' mpc: http://mpc.localhost; \
+style-src 'unsafe-inline' mpc: http://mpc.localhost data: blob:; \
+font-src mpc: http://mpc.localhost data: blob:; \
+img-src mpc: http://mpc.localhost data: blob: https:; \
+media-src mpc: http://mpc.localhost data: blob:; \
+connect-src 'none'; form-action 'none'; frame-src 'none'";
+
+/// A type the deck iframe loads as a subresource, possibly in CORS mode (fonts, module
+/// scripts, `crossorigin` images and media): answered for its opaque origin (`null`).
+fn is_deck_subresource(ty: &str) -> bool {
+    ty.starts_with("font/")
+        || ty.starts_with("image/")
+        || ty.starts_with("video/")
+        || ty.starts_with("audio/")
+        || ty.starts_with("text/css")
+        || ty.starts_with("text/javascript")
+}
+
 /// The response for a request (parts of at most `MAX_CHUNK` bytes).
 pub fn respond(served: &Served, req: &Req, app_origins: &[tauri::Url]) -> Response<Vec<u8>> {
     respond_with(served, req, app_origins, MAX_CHUNK)
@@ -223,10 +247,12 @@ pub fn respond_with(served: &Served, req: &Req, app_origins: &[tauri::Url], max_
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::ACCEPT_RANGES, "bytes");
-    // The deck itself is same-origin; only the app page (PDF fetches) needs CORS.
+    // The app page (PDF fetches) gets CORS; the deck (opaque origin `null`) only for its
+    // subresources, below.
     if let Some(o) = req.origin.filter(|o| is_app_origin(o, app_origins)) {
         builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, o).header(header::VARY, "Origin");
     }
+    let deck_cors = req.origin == Some("null");
     let fail = |b: tauri::http::response::Builder, status: StatusCode| b.status(status).header(header::CONTENT_TYPE, "text/plain").body(Vec::new());
     let response = (|| {
         let f = match served.resolve(req.path) {
@@ -234,9 +260,15 @@ pub fn respond_with(served: &Served, req: &Req, app_origins: &[tauri::Url], max_
             Err(status) => return fail(builder, status),
         };
         let ty = content_type(&f);
-        let builder = builder.header(header::CONTENT_TYPE, ty);
+        let mut builder = builder.header(header::CONTENT_TYPE, ty);
+        if deck_cors && is_deck_subresource(ty) {
+            builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "null").header(header::VARY, "Origin");
+        }
         let Ok(len) = std::fs::metadata(&f).map(|m| m.len()) else { return fail(builder, StatusCode::NOT_FOUND) };
         let html = ty.starts_with("text/html");
+        if html {
+            builder = builder.header(header::CONTENT_SECURITY_POLICY, DECK_CSP);
+        }
         let range = if html { ByteRange::Full } else { parse_range(req.range, len) };
         // Media without a range gets its first part: never a whole video in memory.
         let range = match range {
@@ -421,6 +453,76 @@ mod tests {
         assert_eq!(acao(None), None);
         assert!(is_app_origin("http://tauri.localhost", &["http://tauri.localhost".parse().unwrap()]));
         assert!(!is_app_origin("http://localhost:5174", &o));
+    }
+
+    /// The deck iframe has an opaque origin (no `allow-same-origin`): its CORS loads (fonts,
+    /// module scripts, `crossorigin` media) come with `Origin: null`. Its subresources answer
+    /// them; documents, PDFs and other files (Markdown, `AGENTS.md`) do not.
+    #[test]
+    fn cors_answers_the_opaque_deck_origin_for_subresources_only() {
+        let d = tempfile::tempdir().unwrap();
+        for f in ["f.woff2", "f.ttf", "s.css", "m.js", "i.png", "i.svg", "v.mp4", "a.mp3", "d.html", "d.pdf", "AGENTS.md"] {
+            put(&d.path().join(f), "x");
+        }
+        let s = Served::default();
+        s.set(Some(d.path()));
+        let o = origins();
+        let acao = |path: &str, origin: Option<&str>| {
+            let r = respond(&s, &Req { path, range: None, origin }, &o);
+            r.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).map(|v| v.to_str().unwrap().to_string())
+        };
+        for f in ["/f.woff2", "/f.ttf", "/s.css", "/m.js", "/i.png", "/i.svg", "/v.mp4", "/a.mp3"] {
+            assert_eq!(acao(f, Some("null")).as_deref(), Some("null"), "{f}");
+            assert_eq!(acao(f, Some("https://evil.example")), None, "{f}");
+        }
+        for f in ["/d.html", "/d.pdf", "/AGENTS.md"] {
+            assert_eq!(acao(f, Some("null")), None, "{f}");
+        }
+        // The app page still gets its PDFs.
+        assert_eq!(acao("/d.pdf", Some("tauri://localhost")).as_deref(), Some("tauri://localhost"));
+    }
+
+    /// Deck HTML (shared repos, agent edits) must not send course files anywhere: no fetch,
+    /// forms or frames; inline scripts and styles (Marp) and local resources only; remote
+    /// images are allowed (decks embed them; accepted risk).
+    #[test]
+    fn html_documents_carry_a_restrictive_csp() {
+        let d = tempfile::tempdir().unwrap();
+        put(&d.path().join("d.html"), "<body></body>");
+        put(&d.path().join("f.woff2"), "w");
+        let s = Served::default();
+        s.set(Some(d.path()));
+        let o = origins();
+        let get = |p: &str| respond(&s, &Req { path: p, range: None, origin: None }, &o);
+        let r = get("/d.html");
+        let csp = r.headers().get(header::CONTENT_SECURITY_POLICY).expect("no CSP on deck HTML").to_str().unwrap().to_string();
+        let dirs: std::collections::BTreeMap<&str, Vec<&str>> = csp
+            .split(';')
+            .filter_map(|d| {
+                let mut w = d.split_whitespace();
+                Some((w.next()?, w.collect()))
+            })
+            .collect();
+        let has = |k: &str, v: &[&str]| {
+            let got = dirs.get(k).unwrap_or_else(|| panic!("{k} missing in {csp}"));
+            let mut a = got.clone();
+            let mut b = v.to_vec();
+            a.sort();
+            b.sort();
+            assert_eq!(a, b, "{k} in {csp}");
+        };
+        has("default-src", &["'none'"]);
+        has("connect-src", &["'none'"]);
+        has("form-action", &["'none'"]);
+        has("frame-src", &["'none'"]);
+        has("script-src", &["'unsafe-inline'", "mpc:", "http://mpc.localhost"]);
+        has("style-src", &["'unsafe-inline'", "mpc:", "http://mpc.localhost", "data:", "blob:"]);
+        has("font-src", &["mpc:", "http://mpc.localhost", "data:", "blob:"]);
+        has("media-src", &["mpc:", "http://mpc.localhost", "data:", "blob:"]);
+        has("img-src", &["mpc:", "http://mpc.localhost", "data:", "blob:", "https:"]);
+        assert!(!csp.contains("'unsafe-eval'") && !csp.contains('*'), "{csp}");
+        // Only documents get it.
+        assert!(get("/f.woff2").headers().get(header::CONTENT_SECURITY_POLICY).is_none());
     }
 
     #[test]

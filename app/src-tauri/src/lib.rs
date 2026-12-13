@@ -64,6 +64,21 @@ async fn agent_stop(state: AppStateRef<'_>) -> Result<(), String> {
 }
 
 pub fn run() {
+    let commands: Box<dyn Fn(tauri::ipc::Invoke) -> bool + Send + Sync> = Box::new(tauri::generate_handler![
+        agent_start,
+        agent_write,
+        agent_resize,
+        agent_stop,
+        commands::open_folder,
+        commands::recent_folders,
+        commands::get_settings,
+        commands::set_settings,
+        commands::select,
+        commands::deck_slides,
+        commands::rebuild,
+        commands::build_log,
+        commands::copy_context,
+    ]);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -100,21 +115,20 @@ pub fn run() {
             app.manage(session);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
-            agent_start,
-            agent_write,
-            agent_resize,
-            agent_stop,
-            commands::open_folder,
-            commands::recent_folders,
-            commands::get_settings,
-            commands::set_settings,
-            commands::select,
-            commands::deck_slides,
-            commands::rebuild,
-            commands::build_log,
-            commands::copy_context,
-        ])
+        // App commands only for the app page. Tauri counts every registered scheme (`mpc`) as
+        // a local origin, and WebView2 injects the IPC script into the deck iframe too. The
+        // iframe's origin is opaque (its requests carry `Origin: null`, which Tauri's IPC
+        // protocol already refuses); this check stays in case that ever changes.
+        .invoke_handler(move |invoke| {
+            let origin = invoke.message.headers().get(tauri::http::header::ORIGIN).and_then(|v| v.to_str().ok());
+            let app = invoke.message.webview().app_handle().clone();
+            if !nav::is_app_ipc_origin(origin, &nav::app_origins(dev_url(&app).as_ref())) {
+                eprintln!("M+Code: refused command {} from origin {origin:?}", invoke.message.command());
+                invoke.resolver.reject("This command is only available to the M+Code window.");
+                return true;
+            }
+            commands(invoke)
+        })
         .build(tauri::generate_context!())
         .expect("error while building M+Code")
         .run(|app, event| {

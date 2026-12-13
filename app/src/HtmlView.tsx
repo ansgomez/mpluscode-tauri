@@ -52,5 +52,9 @@ export function HtmlView({ url, version, slide, slideCount, onSlide }: Props) {
   if (url === null) return <div className="placeholder">The HTML file is outside the course folder.</div>
   // Deck HTML (shared repos, agent edits) runs scripts but may never navigate the app window
   // (where it would get the app's IPC) or open windows: no allow-top-navigation, no popups.
-  return <iframe className="html-frame" ref={frame} title="HTML deck" sandbox="allow-scripts allow-same-origin" />
+  // No allow-same-origin: the deck gets an opaque origin ("null"), so its IPC requests carry
+  // `Origin: null` and are refused (WebView2 injects Tauri's IPC script into subframes too).
+  // The `mpc` scheme answers CORS requests from "null" for the deck's fonts and media; slide
+  // sync uses postMessage, which the parent matches by `event.source`, not by origin.
+  return <iframe className="html-frame" ref={frame} title="HTML deck" sandbox="allow-scripts" />
 }

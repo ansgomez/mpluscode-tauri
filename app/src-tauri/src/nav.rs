@@ -32,6 +32,13 @@ pub fn same_origin(a: &Url, b: &Url) -> bool {
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
+/// An IPC request may run an app command: its `Origin` header (set by the webview, not by page
+/// script) is one of the app's own origins. The deck iframe (opaque origin: `null`) and any
+/// request without the header are refused.
+pub fn is_app_ipc_origin(origin: Option<&str>, app_origins: &[Url]) -> bool {
+    origin.and_then(|o| Url::parse(o).ok()).is_some_and(|o| app_origins.iter().any(|a| same_origin(a, &o)))
+}
+
 /// An external page to show in the system browser instead.
 pub fn is_external(url: &Url) -> bool {
     if !matches!(url.scheme(), "http" | "https") {
@@ -129,6 +136,28 @@ mod tests {
         let o = app_origins(None);
         assert!(!is_allowed_main_navigation(&dev, &o));
         assert!(is_allowed_main_navigation(&u("tauri://localhost/"), &o));
+    }
+
+    /// App commands run only for requests whose `Origin` header is the app's own page: never
+    /// for the deck iframe (`null` without allow-same-origin, `mpc` with it), never without one.
+    #[test]
+    fn ipc_only_from_the_app_origin() {
+        let dev = u("http://localhost:5173/");
+        let o = app_origins(Some(&dev));
+        let ok = |s: Option<&str>| is_app_ipc_origin(s, &o);
+        assert!(ok(Some("http://localhost:5173")));
+        assert!(ok(Some("tauri://localhost")));
+        assert!(ok(Some("http://tauri.localhost")));
+        assert!(!ok(Some("null")));
+        assert!(!ok(Some("mpc://localhost")));
+        assert!(!ok(Some("http://mpc.localhost")));
+        assert!(!ok(Some("http://localhost:5174")));
+        assert!(!ok(Some("https://example.com")));
+        assert!(!ok(Some("")));
+        assert!(!ok(Some("not a url")));
+        assert!(!ok(None));
+        // Without a dev server (release builds) its origin is foreign.
+        assert!(!is_app_ipc_origin(Some("http://localhost:5173"), &app_origins(None)));
     }
 
     #[test]

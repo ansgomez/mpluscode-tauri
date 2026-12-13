@@ -44,7 +44,13 @@ Run this on a fresh install of a release build. Automated tests cover the logic;
 
 Do these on Windows (WebView2), Linux (WebKitGTK) and macOS (WebKit).
 
-- [ ] Inside the deck iframe, `window.__TAURI_INTERNALS__` is undefined: open the devtools, pick the deck iframe as the console context, and run `typeof window.__TAURI_INTERNALS__`. Expected: `"undefined"`. Also `fetch('ipc://localhost/agent_write')` (Windows: `http://ipc.localhost/agent_write`) from that context is rejected.
+- [ ] The deck iframe cannot call the app. Open the devtools, pick the deck iframe as the console context (Windows: right-click the deck, Inspect; the frame shows up as `http://mpc.localhost/...`) and run:
+  - `typeof window.__TAURI_INTERNALS__`. On macOS and Linux expected `"undefined"`. On Windows (WebView2) Tauri injects its scripts into subframes, so it may be `"object"`; then the next check must fail.
+  - `window.__TAURI_INTERNALS__.invoke('get_settings').then(r => console.log('LEAK', r), e => console.log('refused', e))`. Expected: `refused` (or a TypeError where the object is undefined), never `LEAK`. Also try `invoke('plugin:clipboard-manager|write_text', {text: 'x'})`: refused, and the clipboard is unchanged.
+  - `origin`. Expected: `"null"` (the iframe sandbox has no `allow-same-origin`).
+  - `fetch('ipc://localhost/get_settings')` (Windows: `http://ipc.localhost/get_settings`) fails (blocked by the deck's CSP).
+- [ ] The deck cannot send data out: in the deck iframe's console, `fetch('https://example.com')` and `new Image().src` with an `http:` URL are blocked (CSP errors in the console); `navigator.sendBeacon('https://example.com', 'x')` returns false or is blocked.
+- [ ] With the opaque deck origin, a Marp deck still works: its fonts load (no CORS errors in the console), images and videos show, and the slide follows the sidebar and moves it back (postMessage).
 - [ ] A deck link with `target="_top"` (add `<a href="https://example.com" target="_top">x</a>` to a test deck, rebuild, click it) does not replace the app: the app stays, and the link opens in the system browser or nothing happens.
 - [ ] The hook port refuses requests without the token: while the agent runs, read the port from `MPLUSCODE_HOOK_ADDR` in the agent's environment, then send `printf 'wrong\n{"event":"Stop","payload":{}}\n' | nc 127.0.0.1 <port>`. The connection closes without a reply and no turn ends in the app.
 - [ ] The app page has a Content Security Policy: in the devtools of the main window, no CSP violations appear while opening a course, viewing a PDF and an HTML deck, and using the terminal.
