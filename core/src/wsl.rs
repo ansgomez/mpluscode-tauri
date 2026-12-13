@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 
 /// `C:\x` -> `/mnt/c/x`; `\\wsl.localhost\D\p` and `\\wsl$\D\p` -> `/p`. Otherwise `None`.
 pub fn to_wsl(path: &Path) -> Option<String> {
-    let s = path.to_string_lossy();
-    if let Some(rest) = unc_rest(&s) {
+    let s = normalize(&path.to_string_lossy());
+    let s = s.as_str();
+    if let Some(rest) = unc_rest(s) {
         // rest = "<distro>\\path..."
         let after = rest.find(['\\', '/']).map(|i| &rest[i..]).unwrap_or("");
         let p = after.replace('\\', "/");
@@ -21,6 +22,18 @@ pub fn to_wsl(path: &Path) -> Option<String> {
         }
     }
     None
+}
+
+/// `//host/x` -> `\\host\x`; `\\?\C:\x` -> `C:\x`; `\\?\UNC\h\s` -> `\\h\s`.
+fn normalize(s: &str) -> String {
+    let s = if s.starts_with("//") { s.replace('/', "\\") } else { s.to_string() };
+    if let Some(r) = s.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{r}")
+    } else if let Some(r) = s.strip_prefix("\\\\?\\") {
+        r.to_string()
+    } else {
+        s
+    }
 }
 
 /// The part after `\\\\wsl.localhost\\` or `\\\\wsl$\\` (case-insensitive prefix), if any.
@@ -49,7 +62,7 @@ pub fn from_wsl(linux: &str, distro: &str) -> PathBuf {
 
 /// Whether `path` is a `\\wsl.localhost\...` or `\\wsl$\...` UNC path.
 pub fn is_wsl_unc(path: &Path) -> bool {
-    unc_rest(&path.to_string_lossy()).is_some()
+    unc_rest(&normalize(&path.to_string_lossy())).is_some()
 }
 
 #[cfg(test)]
@@ -82,6 +95,19 @@ mod tests {
         assert_eq!(w(r"\\wsl$\Ubuntu\home\u").as_deref(), Some("/home/u"));
         assert_eq!(w(r"\\WSL.LOCALHOST\Ubuntu\home").as_deref(), Some("/home"));
         assert_eq!(w(r"\\wsl$\Ubuntu").as_deref(), Some("/"));
+    }
+
+    #[test]
+    fn verbatim_and_forward_slash_unc() {
+        assert_eq!(w(r"\\?\C:\x\y").as_deref(), Some("/mnt/c/x/y"));
+        assert_eq!(w(r"\\?\C:\Users\Jörg Müller").as_deref(), Some("/mnt/c/Users/Jörg Müller"));
+        assert_eq!(w(r"\\?\UNC\wsl.localhost\Ubuntu\home\u").as_deref(), Some("/home/u"));
+        assert_eq!(w(r"\\?\UNC\wsl$\Ubuntu\home").as_deref(), Some("/home"));
+        assert_eq!(w("//wsl.localhost/Ubuntu/home/u").as_deref(), Some("/home/u"));
+        assert_eq!(w("//wsl$/Ubuntu/home").as_deref(), Some("/home"));
+        assert_eq!(w(r"\\?\UNC\server\share"), None);
+        assert!(is_wsl_unc(Path::new(r"\\?\UNC\wsl.localhost\Ubuntu\home")));
+        assert!(is_wsl_unc(Path::new("//wsl$/Ubuntu")));
     }
 
     #[test]
