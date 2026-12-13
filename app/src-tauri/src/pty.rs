@@ -7,11 +7,13 @@ use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub const MAX_CHUNK: usize = 16 * 1024;
 pub const FLUSH_EVERY: Duration = Duration::from_millis(16);
+/// Between SIGHUP/SIGTERM and SIGKILL when stopping the agent.
+pub const KILL_GRACE: Duration = Duration::from_secs(1);
 /// After the child exits, how long to wait for its last output before reporting the exit.
 const DRAIN_WAIT: Duration = Duration::from_secs(1);
 
@@ -112,6 +114,26 @@ pub struct Pty {
     master: Mutex<Box<dyn MasterPty + Send>>,
     writer: Mutex<Box<dyn Write + Send>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    pid: Option<u32>,
+    /// Set by the waiter thread once the child has been reaped.
+    exited: Arc<(Mutex<bool>, Condvar)>,
+}
+
+/// Waits until `exited` is set or `t` passed; true if exited.
+fn wait_exited(exited: &(Mutex<bool>, Condvar), t: Duration) -> bool {
+    let (m, cv) = exited;
+    let g = m.lock().unwrap();
+    let (g, _) = cv.wait_timeout_while(g, t, |done| !*done).unwrap();
+    *g
+}
+
+/// SIGKILL for the agent's process group after `KILL_GRACE` (also hits children that
+/// outlive or ignore the softer signals).
+#[cfg(unix)]
+fn kill_group_after_grace(pgid: libc::pid_t, exited: &(Mutex<bool>, Condvar)) {
+    wait_exited(exited, KILL_GRACE);
+    // SAFETY: plain syscall; pgid > 1 checked by the caller.
+    unsafe { libc::killpg(pgid, libc::SIGKILL) };
 }
 
 impl Pty {
@@ -137,6 +159,9 @@ impl Pty {
         // The child holds its own copy; ours would keep the reader from seeing EOF.
         drop(pair.slave);
         let killer = child.clone_killer();
+        let pid = child.process_id();
+        let exited = Arc::new((Mutex::new(false), Condvar::new()));
+        let exited_w = exited.clone();
         let reader = pair.master.try_clone_reader().map_err(io::Error::other)?;
         let writer = pair.master.take_writer().map_err(io::Error::other)?;
 
@@ -152,6 +177,8 @@ impl Pty {
         std::thread::Builder::new().name("mpluscode-pty-wait".into()).spawn(move || {
             let status = child.wait();
             let run_time = started.elapsed();
+            *exited_w.0.lock().unwrap() = true;
+            exited_w.1.notify_all();
             // Let the last output through first (on ConPTY the reader may only end once the
             // pty is closed, hence the bound).
             let _ = done_rx.recv_timeout(DRAIN_WAIT);
@@ -161,7 +188,7 @@ impl Pty {
             };
             on_exit(code, run_time);
         })?;
-        Ok(Pty { master: Mutex::new(pair.master), writer: Mutex::new(writer), killer: Mutex::new(killer) })
+        Ok(Pty { master: Mutex::new(pair.master), writer: Mutex::new(writer), killer: Mutex::new(killer), pid, exited })
     }
 
     pub fn write(&self, data: &[u8]) -> io::Result<()> {
@@ -174,7 +201,45 @@ impl Pty {
         self.master.lock().unwrap().resize(size(cols, rows)).map_err(io::Error::other)
     }
 
+    /// The child's process id (it leads its own process group).
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    /// Stops the child without blocking: on Unix SIGHUP and SIGTERM to its process group
+    /// (the pty child leads its own session), SIGKILL to the group after `KILL_GRACE`.
+    /// On Windows portable-pty's killer (TerminateProcess).
     pub fn kill(&self) -> io::Result<()> {
+        self.terminate(false)
+    }
+
+    /// As `kill`, but waits for the escalation and (up to another `KILL_GRACE`) for the
+    /// child to be reaped (app quit).
+    pub fn kill_blocking(&self) -> io::Result<()> {
+        self.terminate(true)?;
+        wait_exited(&self.exited, KILL_GRACE);
+        Ok(())
+    }
+
+    fn terminate(&self, blocking: bool) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pid.map(|p| p as libc::pid_t).filter(|p| *p > 1) {
+            // SAFETY: plain syscalls on our own child's process group.
+            unsafe {
+                libc::killpg(pgid, libc::SIGHUP);
+                libc::killpg(pgid, libc::SIGTERM);
+            }
+            let exited = self.exited.clone();
+            if blocking {
+                kill_group_after_grace(pgid, &exited);
+            } else {
+                std::thread::Builder::new()
+                    .name("mpluscode-pty-kill".into())
+                    .spawn(move || kill_group_after_grace(pgid, &exited))?;
+            }
+            return Ok(());
+        }
+        let _ = blocking;
         self.killer.lock().unwrap().kill()
     }
 }
@@ -343,6 +408,47 @@ mod tests {
             let (out, code) = run("read x; echo got:$x", Some(b"hi\r"));
             assert!(out.concat().contains("got:hi"), "{out:?}");
             assert_eq!(code, Some(0));
+        }
+
+        fn alive(pid: &str) -> bool {
+            let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
+            let st = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            !st.is_empty() && !st.starts_with('Z')
+        }
+
+        #[test]
+        fn kill_ends_group_that_ignores_hup_and_term() {
+            let out = Arc::new(Mutex::new(String::new()));
+            let o2 = out.clone();
+            let (tx, rx) = mpsc::channel();
+            let script = "trap '' HUP TERM; sleep 60 & echo GC:$!; wait; sleep 60";
+            let pty = Pty::spawn(spec(script), move |s| o2.lock().unwrap().push_str(&s), move |code, _| {
+                let _ = tx.send(code);
+            })
+            .unwrap();
+            let t = std::time::Instant::now();
+            let gc = loop {
+                let s = out.lock().unwrap().clone();
+                if let Some(i) = s.find("GC:") {
+                    let rest: String = s[i + 3..].chars().take_while(char::is_ascii_digit).collect();
+                    if !rest.is_empty() && s[i + 3 + rest.len()..].starts_with(['\r', '\n']) {
+                        break rest;
+                    }
+                }
+                assert!(t.elapsed() < Duration::from_secs(5), "no grandchild pid: {s:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let pid = pty.pid().unwrap().to_string();
+            assert!(alive(&pid) && alive(&gc));
+            pty.kill().unwrap();
+            let code = rx.recv_timeout(Duration::from_secs(3)).expect("child survived kill");
+            assert_ne!(code, Some(0));
+            let t = std::time::Instant::now();
+            while alive(&gc) && t.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(!alive(&gc), "grandchild {gc} survived");
+            assert!(!alive(&pid));
         }
 
         #[test]

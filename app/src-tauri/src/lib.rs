@@ -50,8 +50,7 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             let config = app.path().app_config_dir()?;
-            let temp = std::env::temp_dir().join(format!("mpluscode-{}", std::process::id()));
-            app.manage(AppState::new(config.join("settings.json"), temp));
+            app.manage(AppState::new(config.join("settings.json"), &std::env::temp_dir())?);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![agent_start, agent_write, agent_resize, agent_stop])

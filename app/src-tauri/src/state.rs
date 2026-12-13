@@ -64,7 +64,7 @@ pub struct AppState {
     pub settings_path: PathBuf,
     /// Serialises load-modify-save of the settings file.
     pub settings_lock: Mutex<()>,
-    /// Holds the `claude --settings` file.
+    /// Holds the `claude --settings` file: private (0700), random name, removed at shutdown.
     pub temp_dir: PathBuf,
     /// Unix shell for the agent (`None`: `$SHELL`, else `/bin/sh`).
     pub shell: Option<String>,
@@ -76,16 +76,21 @@ pub struct AppState {
     agent: Mutex<Option<AgentRun>>,
     generation: Mutex<u64>,
     me: Weak<AppState>,
+    /// Removes `temp_dir` when dropped.
+    temp_guard: Mutex<Option<tempfile::TempDir>>,
 }
 
 impl AppState {
-    pub fn new(settings_path: PathBuf, temp_dir: PathBuf) -> Arc<AppState> {
-        Self::with_shell(settings_path, temp_dir, None, true)
+    /// `temp_base`: where the private settings-file directory is created.
+    pub fn new(settings_path: PathBuf, temp_base: &Path) -> io::Result<Arc<AppState>> {
+        Self::with_shell(settings_path, temp_base, None, true)
     }
 
     /// `shell`: the Unix shell for the agent; `use_login_path`: overlay the login PATH.
-    pub fn with_shell(settings_path: PathBuf, temp_dir: PathBuf, shell: Option<String>, use_login_path: bool) -> Arc<AppState> {
-        Arc::new_cyclic(|me| AppState {
+    pub fn with_shell(settings_path: PathBuf, temp_base: &Path, shell: Option<String>, use_login_path: bool) -> io::Result<Arc<AppState>> {
+        let guard = agent::private_dir(temp_base)?;
+        let temp_dir = guard.path().to_path_buf();
+        Ok(Arc::new_cyclic(|me| AppState {
             root: Mutex::new(None),
             settings_path,
             settings_lock: Mutex::new(()),
@@ -97,7 +102,8 @@ impl AppState {
             agent: Mutex::new(None),
             generation: Mutex::new(0),
             me: me.clone(),
-        })
+            temp_guard: Mutex::new(Some(guard)),
+        }))
     }
 
     /// Hook point: a hook payload named the agent's session; stored for the open root.
@@ -264,12 +270,12 @@ impl AppState {
     pub fn shutdown(&self) {
         *self.generation.lock().unwrap() += 1;
         if let Some(run) = self.agent.lock().unwrap().take() {
-            let _ = run.pty.kill();
+            let _ = run.pty.kill_blocking();
         }
         if let Some(h) = self.hook.lock().unwrap().take() {
             h.server.stop();
         }
-        let _ = std::fs::remove_dir_all(&self.temp_dir);
+        drop(self.temp_guard.lock().unwrap().take());
     }
 
     /// The hook server's address, once started.
@@ -314,7 +320,16 @@ mod tests {
     #[test]
     fn hook_event_stores_session_and_forwards() {
         let d = tempfile::tempdir().unwrap();
-        let st = AppState::new(d.path().join("s.json"), d.path().join("tmp"));
+        let st = AppState::new(d.path().join("s.json"), d.path()).unwrap();
+        // The settings-file directory is private and not a guessable name.
+        assert_ne!(st.temp_dir, d.path().join(format!("mpluscode-{}", std::process::id())));
+        assert!(st.temp_dir.starts_with(d.path()) && st.temp_dir.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&st.temp_dir).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        let tmp = st.temp_dir.clone();
         // No root open: nothing stored, still forwarded.
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s2 = seen.clone();
@@ -330,6 +345,8 @@ mod tests {
         let c = SettingsStore::load(&d.path().join("s.json")).course(Path::new("/course"));
         assert_eq!(c.session_id.as_deref(), Some("y"));
         assert_eq!(seen.lock().unwrap().len(), 3);
+        st.shutdown();
+        assert!(!tmp.exists());
     }
 
     #[cfg(unix)]
@@ -348,7 +365,7 @@ mod tests {
                 CourseSettings { agent_command: Some(cmd.into()), session_id: session.map(String::from), commit_only_when_asked: false, ..Default::default() },
             );
             store.save(&sp).unwrap();
-            let st = AppState::with_shell(sp, d.path().join("tmp"), Some("/bin/sh".into()), false);
+            let st = AppState::with_shell(sp, d.path(), Some("/bin/sh".into()), false).unwrap();
             *st.root.lock().unwrap() = Some(root);
             (d, st)
         }

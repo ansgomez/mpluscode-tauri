@@ -225,12 +225,38 @@ pub fn new_token() -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// A new private directory (mode 0700 on Unix, random name) in `base` for the settings file;
+/// removed when the returned guard drops.
+pub fn private_dir(base: &Path) -> io::Result<tempfile::TempDir> {
+    std::fs::create_dir_all(base)?;
+    let mut b = tempfile::Builder::new();
+    b.prefix("mpluscode-");
+    // Created with this mode (not chmod-ed afterwards): never readable by others.
+    #[cfg(unix)]
+    b.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    b.tempdir_in(base)
+}
+
 /// Writes the `claude --settings` file into `dir` (created) and returns its path.
+/// The file is created anew with mode 0600; an existing symlink (or other non-file) at its
+/// path is refused.
 pub fn write_settings_file(dir: &Path, hook_command: &str) -> io::Result<PathBuf> {
+    use std::io::Write;
     std::fs::create_dir_all(dir)?;
     let path = dir.join("claude-settings.json");
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_file() => std::fs::remove_file(&path)?,
+        Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, "settings path is not a regular file")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     let json = serde_json::to_string_pretty(&claude_settings_json(hook_command)).map_err(io::Error::other)?;
-    std::fs::write(&path, json)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true); // create_new never follows a symlink
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut f = opts.open(&path)?;
+    f.write_all(json.as_bytes())?;
     Ok(path)
 }
 
@@ -384,6 +410,35 @@ mod tests {
         let p = write_settings_file(&d.path().join("sub"), "'/x/mpluscode-hook'").unwrap();
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["command"], "'/x/mpluscode-hook' Stop");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_dir_and_file_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().unwrap();
+        let dir = private_dir(base.path()).unwrap();
+        let name = dir.path().file_name().unwrap().to_string_lossy().into_owned();
+        assert_ne!(name, format!("mpluscode-{}", std::process::id()));
+        assert!(name.starts_with("mpluscode-") && name.len() > "mpluscode-".len() + 4, "{name}");
+        assert_eq!(std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777, 0o700);
+        let f = write_settings_file(dir.path(), "'h'").unwrap();
+        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+        // Written again (next start): still 0600, content replaced.
+        let f = write_settings_file(dir.path(), "'h2'").unwrap();
+        assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(std::fs::read_to_string(&f).unwrap().contains("'h2' Stop"));
+        // A planted symlink is refused and its target left alone.
+        let other = base.path().join("victim.json");
+        std::fs::write(&other, "keep").unwrap();
+        let d2 = private_dir(base.path()).unwrap();
+        std::os::unix::fs::symlink(&other, d2.path().join("claude-settings.json")).unwrap();
+        assert!(write_settings_file(d2.path(), "'h'").is_err());
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep");
+        // Removed with its guard.
+        let p = dir.path().to_path_buf();
+        drop(dir);
+        assert!(!p.exists());
     }
 
     #[cfg(unix)]
