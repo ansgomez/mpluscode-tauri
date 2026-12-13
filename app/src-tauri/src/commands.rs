@@ -63,7 +63,12 @@ pub async fn build_log(session: SessionRef<'_>) -> Result<String, String> {
     Ok(session.build_log())
 }
 
+/// Puts the context line on the clipboard. Written from Rust, so the webviews need no clipboard
+/// permission (a page that could write the clipboard could plant a command for the user to
+/// paste into the agent terminal).
 #[tauri::command]
-pub async fn copy_context(session: SessionRef<'_>) -> Result<String, String> {
-    blocking(&session, |s| s.context()).await
+pub async fn copy_context(app: AppHandle, session: SessionRef<'_>) -> Result<(), String> {
+    use tauri_plugin_clipboard_manager::ClipboardExt;
+    let text = blocking(&session, |s| s.context()).await?;
+    app.clipboard().write_text(text).map_err(|e| format!("Could not copy: {e}"))
 }

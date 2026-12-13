@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
-import { api, copyText, fileUrl, pickFolder, subscribe } from './api'
+import { api, fileUrl, pickFolder, subscribe } from './api'
 import { BuildLog } from './BuildLog'
 import { pageCountOf, type Jump } from './PdfView'
 import { SettingsDialog } from './SettingsDialog'
@@ -219,7 +219,7 @@ export default function App() {
 
   const copyContext = async () => {
     try {
-      await copyText(await api.copyContext())
+      await api.copyContext()
       setNotice('Context copied. Paste it into the agent with your prompt.')
     } catch (e) {
       setNotice(`Could not copy the context: ${String(e)}`)

@@ -3,7 +3,6 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { open } from '@tauri-apps/plugin-dialog'
-import { writeText } from '@tauri-apps/plugin-clipboard-manager'
 import { servePath, type BuildStatus, type CourseSettings, type CourseView, type SlideView, type TurnEnded } from './state'
 
 // Command arguments are camelCase on this side (Tauri maps them to the Rust snake_case names).
@@ -23,7 +22,8 @@ export const api = {
 
   rebuild: (deckIndex: number) => invoke<void>('rebuild', { deckIndex }),
   buildLog: () => invoke<string>('build_log'),
-  copyContext: () => invoke<string>('copy_context'),
+  /** Puts the context line on the clipboard (the backend writes it). */
+  copyContext: () => invoke<void>('copy_context'),
 }
 
 /** The folder picked in the system dialog, or null. */
@@ -42,9 +42,6 @@ export function fileUrl(serveRoot: string, path: string): string | null {
   const rel = servePath(serveRoot, path)
   return rel === null ? null : convertFileSrc('', 'mpc') + rel
 }
-
-/** Puts `text` on the clipboard (through the backend: no user-activation limits). */
-export const copyText = (text: string) => writeText(text)
 
 export interface Events {
   agentOutput: (chunk: string) => void
