@@ -6,7 +6,7 @@ use mpluscode_core::{parse_hook, HookEvent, HookRequest, HookResponse, MAX_PAYLO
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 /// Longest request line accepted (payload plus the envelope).
@@ -19,10 +19,13 @@ const MAX_CONNECTIONS: usize = 64;
 /// Gets each parsed hook event; returns the context line for `PromptSubmitted`.
 pub type Handler = Arc<dyn Fn(HookEvent) -> Option<String> + Send + Sync>;
 type OnRequest = Arc<dyn Fn(&str) + Send + Sync>;
+/// The token requests must send; replaced at every agent launch (`set_token`).
+type Token = Arc<RwLock<Arc<str>>>;
 
 pub struct HookServer {
     addrs: Vec<SocketAddr>,
     stop: Arc<AtomicBool>,
+    token: Token,
 }
 
 impl HookServer {
@@ -53,7 +56,7 @@ impl HookServer {
         }
         let addrs = listeners.iter().map(|l| l.local_addr()).collect::<io::Result<Vec<_>>>()?;
         let stop = Arc::new(AtomicBool::new(false));
-        let token: Arc<str> = token.into();
+        let token: Token = Arc::new(RwLock::new(token.into()));
         let active = Arc::new(AtomicUsize::new(0));
         for l in listeners {
             let (stop, handler, token, active) = (stop.clone(), handler.clone(), token.clone(), active.clone());
@@ -63,7 +66,13 @@ impl HookServer {
                 .spawn(move || accept_loop(l, stop, on_request, handler, token, active))?;
         }
         let first_addr = addrs[0];
-        Ok((HookServer { addrs, stop }, first_addr))
+        Ok((HookServer { addrs, stop, token }, first_addr))
+    }
+
+    /// Replaces the token: from now on requests with the old one are dropped (a delayed hook
+    /// from a replaced agent, or from the previous course's).
+    pub fn set_token(&self, token: String) {
+        *self.token.write().unwrap() = token.into();
     }
 
     /// Bound addresses (the first one goes into `MPLUSCODE_HOOK_ADDR`).
@@ -121,7 +130,7 @@ pub fn bind_addrs() -> Vec<IpAddr> {
     v
 }
 
-fn accept_loop(l: TcpListener, stop: Arc<AtomicBool>, on_request: OnRequest, handler: Handler, token: Arc<str>, active: Arc<AtomicUsize>) {
+fn accept_loop(l: TcpListener, stop: Arc<AtomicBool>, on_request: OnRequest, handler: Handler, token: Token, active: Arc<AtomicUsize>) {
     for conn in l.incoming() {
         if stop.load(Ordering::SeqCst) {
             break;
@@ -145,12 +154,14 @@ fn accept_loop(l: TcpListener, stop: Arc<AtomicBool>, on_request: OnRequest, han
 /// Reads the token line (at most `MAX_TOKEN_LINE` bytes), then, only with the right token,
 /// the request line. A bad token, bad JSON or an oversize line closes the connection without
 /// a reply.
-fn serve(stream: TcpStream, on_request: &OnRequest, handler: &Handler, token: &str) {
+fn serve(stream: TcpStream, on_request: &OnRequest, handler: &Handler, token: &Token) {
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     let mut r = BufReader::new(&stream);
     let Some(sent) = read_line(&mut r, MAX_TOKEN_LINE) else { return };
-    if !token_eq(&sent, token.as_bytes()) {
+    // The token current when the request arrives.
+    let current = token.read().unwrap().clone();
+    if !token_eq(&sent, current.as_bytes()) {
         return;
     }
     let Some(line) = read_line(&mut r, MAX_LINE) else { return };

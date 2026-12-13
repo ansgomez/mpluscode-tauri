@@ -95,6 +95,9 @@ pub struct AppState {
     bind_source: Mutex<BindSource>,
     agent: Mutex<Option<AgentRun>>,
     generation: Mutex<u64>,
+    /// Serialises whole agent launches (replace, spawn, store): overlapping starts (Restart,
+    /// New session, a folder open) never both replace the same old run.
+    launch: Mutex<()>,
     me: Weak<AppState>,
     /// Removes `temp_dir` when dropped.
     temp_guard: Mutex<Option<tempfile::TempDir>>,
@@ -127,6 +130,7 @@ impl AppState {
             bind_source: Mutex::new(Arc::new(bind_addrs)),
             agent: Mutex::new(None),
             generation: Mutex::new(0),
+            launch: Mutex::new(()),
             me: me.clone(),
             temp_guard: Mutex::new(Some(guard)),
             #[cfg(test)]
@@ -169,15 +173,19 @@ impl AppState {
         h.and_then(|h| h(e))
     }
 
-    /// The running hook server's address and token (started on first use). The addresses
-    /// are checked again on every call (each agent start): on Windows the WSL adapter appears
-    /// when the WSL VM starts and changes its address after `wsl --shutdown` or a reboot. When
-    /// they changed the server is replaced (new port and token; the agent gets both anew).
+    /// The running hook server's address and a new token for the agent about to start (the
+    /// server is started on first use). Every call rotates the token: hooks of an agent
+    /// started before (a delayed `Stop`, an old session id) are dropped from now on. The
+    /// addresses are checked again on every call: on Windows the WSL adapter appears when the
+    /// WSL VM starts and changes its address after `wsl --shutdown` or a reboot. When they
+    /// changed the server is replaced (new port and token; the agent gets both anew).
     fn ensure_hook_server(&self) -> io::Result<(SocketAddr, String)> {
         let wanted = (self.bind_source.lock().unwrap())();
         let mut g = self.hook.lock().unwrap();
-        if let Some(h) = g.as_ref() {
+        if let Some(h) = g.as_mut() {
             if h.wanted == wanted {
+                h.token = agent::new_token();
+                h.server.set_token(h.token.clone());
                 return Ok((h.addr, h.token.clone()));
             }
         }
@@ -204,6 +212,9 @@ impl AppState {
     /// Starts the agent for the open root (replacing a running one). Claude resumes the
     /// stored session unless `fresh`; a resumed start that fails at once is retried fresh.
     pub fn start_agent(&self, sink: Arc<dyn AgentSink>, cols: u16, rows: u16, fresh: bool) -> Result<(), String> {
+        let _launch = self.launch.lock().unwrap();
+        // Whatever starts now, hooks of the agent before it no longer count.
+        self.revoke_hook_token();
         let root = self.root.lock().unwrap().clone().ok_or("No folder is open.")?;
         let key = self.settings_key().unwrap_or_else(|| root.clone());
         let settings = {
@@ -265,6 +276,10 @@ impl AppState {
         // Held until the run is stored and announced: a child that exits at once is handled
         // after that.
         let mut slot = self.agent.lock().unwrap();
+        // Normally empty (launches are serialised); a run stored meanwhile is replaced too.
+        if let Some(stale) = slot.take() {
+            let _ = stale.pty.kill();
+        }
         let pty = Pty::spawn(
             spec,
             move |chunk| {
@@ -338,8 +353,19 @@ impl AppState {
         run.pty.resize(cols, rows).map_err(|e| e.to_string())
     }
 
-    /// Ends the agent (its exit is still reported, never retried).
+    /// Hooks with the current token are dropped from now on (the token is replaced by one
+    /// nobody has). The next Claude launch gets a new one.
+    fn revoke_hook_token(&self) {
+        if let Some(h) = self.hook.lock().unwrap().as_mut() {
+            h.token = agent::new_token();
+            h.server.set_token(h.token.clone());
+        }
+    }
+
+    /// Ends the agent (its exit is still reported, never retried). Its hooks (and those of
+    /// the course it ran in) no longer count.
     pub fn stop_agent(&self) {
+        self.revoke_hook_token();
         let mut g = self.agent.lock().unwrap();
         if let Some(run) = g.as_mut() {
             run.stopped = true;
@@ -409,13 +435,15 @@ mod tests {
         let a2 = addrs.clone();
         *st.bind_source.lock().unwrap() = Arc::new(move || a2.lock().unwrap().clone());
         let first = st.ensure_hook_server().unwrap();
-        // Unchanged: the same server (address and token).
-        assert_eq!(st.ensure_hook_server().unwrap(), first);
+        // Unchanged: the same server (address), a new token for each launch.
+        let again = st.ensure_hook_server().unwrap();
+        assert_eq!(again.0, first.0);
+        assert_ne!(again.1, first.1, "token not rotated");
         // The WSL adapter came up: a new server.
         addrs.lock().unwrap().push(IpAddr::V6(Ipv6Addr::LOCALHOST));
         let second = st.ensure_hook_server().unwrap();
-        assert_ne!(second.1, first.1, "not rebound");
-        assert_eq!(st.ensure_hook_server().unwrap(), second);
+        assert_eq!(st.hook.lock().unwrap().as_ref().unwrap().wanted.len(), 2, "not rebound");
+        assert_eq!(st.ensure_hook_server().unwrap().0, second.0);
         // The old server no longer answers.
         std::thread::sleep(Duration::from_millis(100));
         if let Ok(mut s) = std::net::TcpStream::connect_timeout(&first.0, Duration::from_millis(500)) {
@@ -565,6 +593,111 @@ mod tests {
             std::thread::sleep(Duration::from_millis(200));
             assert_eq!(*rec.exits.lock().unwrap(), vec![Some(127)]);
             assert_eq!(*calls.0.lock().unwrap(), ["started", "stopped"]);
+        }
+
+        /// Sends `event` with `token` to the hook server; the reply (empty when dropped).
+        fn send_hook(addr: SocketAddr, token: &str, event: &str, session: &str) -> String {
+            use std::io::{Read, Write};
+            let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let req = mpluscode_core::HookRequest { event: event.into(), payload: serde_json::json!({ "session_id": session }) };
+            s.write_all(&mpluscode_core::encode_request(token, &req).unwrap()).unwrap();
+            let mut out = String::new();
+            let _ = s.read_to_string(&mut out);
+            out
+        }
+
+        fn wait_output(rec: &Rec, n: usize, marker: &str) -> Vec<String> {
+            let t = Instant::now();
+            loop {
+                let out = rec.out.lock().unwrap().concat();
+                let toks: Vec<String> = out.split(marker).skip(1).map(|r| r.chars().take_while(|c| c.is_ascii_hexdigit()).collect()).collect();
+                if toks.len() >= n || t.elapsed() > Duration::from_secs(10) {
+                    return toks;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        /// A delayed hook from the agent before a restart (or from the old course's agent) must
+        /// not end the new agent's turn nor store its session id.
+        #[test]
+        fn hooks_with_the_previous_token_are_dropped_after_a_restart() {
+            let (d, st) = state("sh -c 'echo TOK=$MPLUSCODE_HOOK_TOKEN; sleep 30' x", None);
+            let seen: Arc<Mutex<Vec<HookEvent>>> = Arc::default();
+            let s2 = seen.clone();
+            *st.hook_handler.write().unwrap() = Some(Arc::new(move |e| {
+                s2.lock().unwrap().push(e);
+                None
+            }));
+            let rec = Arc::new(Rec::default());
+            st.start_agent(rec.clone(), 80, 24, true).unwrap();
+            let old = wait_output(&rec, 1, "TOK=")[0].clone();
+            st.start_agent(rec.clone(), 80, 24, true).unwrap();
+            let toks = wait_output(&rec, 2, "TOK=");
+            assert_eq!(toks.len(), 2, "{toks:?}");
+            let new = toks[1].clone();
+            assert_ne!(old, new, "the token was not rotated at the restart");
+            let addr = st.hook_addr().unwrap();
+            let root = st.root.lock().unwrap().clone().unwrap();
+            let stored = || SettingsStore::load(&d.path().join("settings.json")).course(&root).session_id;
+            // The old agent's late Stop: dropped.
+            assert_eq!(send_hook(addr, &old, "Stop", "old-session"), "");
+            assert!(seen.lock().unwrap().is_empty(), "{:?}", seen.lock().unwrap());
+            assert_eq!(stored(), None);
+            // The new agent's: handled.
+            assert!(!send_hook(addr, &new, "Stop", "new-session").is_empty());
+            assert_eq!(seen.lock().unwrap().len(), 1);
+            assert_eq!(stored().as_deref(), Some("new-session"));
+            // Stopped (also: another course opened): its token is void too.
+            st.stop_agent();
+            assert_eq!(send_hook(addr, &new, "Stop", "late"), "");
+            assert_eq!(seen.lock().unwrap().len(), 1);
+            assert_eq!(stored().as_deref(), Some("new-session"));
+            st.shutdown();
+        }
+
+        /// Restart, New session and folder opens can overlap: whatever the order, one agent
+        /// runs afterwards and every replaced process is gone.
+        #[test]
+        fn concurrent_starts_leave_one_live_agent() {
+            let (_d, st) = state("sh -c 'echo $$ >> pids; exec sleep 30' x", None);
+            let root = st.root.lock().unwrap().clone().unwrap();
+            let rec = Arc::new(Rec::default());
+            for _ in 0..4 {
+                let barrier = Arc::new(std::sync::Barrier::new(3));
+                let hs: Vec<_> = (0..3)
+                    .map(|_| {
+                        let (st, rec, b) = (st.clone(), rec.clone(), barrier.clone());
+                        std::thread::spawn(move || {
+                            b.wait();
+                            st.start_agent(rec, 80, 24, true).unwrap();
+                        })
+                    })
+                    .collect();
+                for h in hs {
+                    h.join().unwrap();
+                }
+            }
+            let alive = || -> Vec<i32> {
+                let pids = std::fs::read_to_string(root.join("pids")).unwrap_or_default();
+                // SAFETY: signal 0 only checks that the process exists.
+                pids.lines().filter_map(|l| l.trim().parse::<i32>().ok()).filter(|p| unsafe { libc::kill(*p, 0) } == 0).collect()
+            };
+            let t = Instant::now();
+            while (alive().len() > 1 || std::fs::read_to_string(root.join("pids")).unwrap_or_default().lines().count() < 12) && t.elapsed() < Duration::from_secs(8) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let live = alive();
+            assert_eq!(live.len(), 1, "live agents: {live:?}");
+            // The one left is the one the app controls.
+            st.stop_agent();
+            let t = Instant::now();
+            while !alive().is_empty() && t.elapsed() < Duration::from_secs(8) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(alive().is_empty(), "the stored agent is not the live one: {:?}", alive());
+            st.shutdown();
         }
 
         #[test]
