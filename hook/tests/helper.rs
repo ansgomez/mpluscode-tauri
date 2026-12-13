@@ -1,0 +1,117 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+fn run(event: &str, addr: Option<&str>, token: Option<&str>, stdin: &[u8]) -> (String, i32, Duration) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mpluscode-hook"));
+    cmd.arg(event).env_remove("MPLUSCODE_HOOK_ADDR").env_remove("MPLUSCODE_HOOK_TOKEN");
+    if let Some(a) = addr {
+        cmd.env("MPLUSCODE_HOOK_ADDR", a);
+    }
+    if let Some(t) = token {
+        cmd.env("MPLUSCODE_HOOK_TOKEN", t);
+    }
+    let start = Instant::now();
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(stdin).ok();
+    let mut out = String::new();
+    child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+    let mut err = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+    assert!(err.is_empty(), "stderr must be empty: {err}");
+    let code = child.wait().unwrap().code().unwrap();
+    (out, code, start.elapsed())
+}
+
+fn server(reply: &'static str) -> (String, mpsc::Receiver<String>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
+        tx.send(line).unwrap();
+        writeln!(s, "{reply}").unwrap();
+    });
+    (addr, rx)
+}
+
+#[test]
+fn prints_context_for_user_prompt_submit() {
+    let (addr, rx) = server(r#"{"context":"X"}"#);
+    let (out, code, _) = run("UserPromptSubmit", Some(&addr), Some("tok"), br#"{"session_id":"s1"}"#);
+    assert_eq!(code, 0);
+    assert_eq!(out.trim_end(), "X");
+    let v: serde_json::Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
+    assert_eq!(v["token"], "tok");
+    assert_eq!(v["event"], "UserPromptSubmit");
+    assert_eq!(v["payload"]["session_id"], "s1");
+}
+
+#[test]
+fn stop_prints_nothing_even_with_context() {
+    let (addr, rx) = server(r#"{"context":"X"}"#);
+    let (out, code, _) = run("Stop", Some(&addr), Some("tok"), b"{}");
+    assert_eq!(code, 0);
+    assert_eq!(out, "");
+    assert!(rx.recv().unwrap().contains("\"Stop\""));
+}
+
+#[test]
+fn closed_port_exits_zero_quietly_and_fast() {
+    let port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let (out, code, el) = run("UserPromptSubmit", Some(&format!("127.0.0.1:{port}")), Some("t"), b"{}");
+    assert_eq!((out.as_str(), code), ("", 0));
+    assert!(el < Duration::from_secs(10));
+}
+
+#[test]
+fn missing_env_exits_immediately() {
+    let (out, code, el) = run("UserPromptSubmit", None, None, b"{}");
+    assert_eq!((out.as_str(), code), ("", 0));
+    assert!(el < Duration::from_secs(2));
+    let (out, code, _) = run("UserPromptSubmit", Some("127.0.0.1:1"), None, b"{}");
+    assert_eq!((out.as_str(), code), ("", 0));
+}
+
+#[test]
+fn silent_server_is_cut_off_at_deadline() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        let (_s, _) = l.accept().unwrap();
+        std::thread::sleep(Duration::from_secs(20));
+    });
+    let (out, code, el) = run("UserPromptSubmit", Some(&addr), Some("t"), b"{}");
+    assert_eq!((out.as_str(), code), ("", 0));
+    assert!(el >= Duration::from_secs(9) && el < Duration::from_secs(12), "{el:?}");
+}
+
+#[test]
+fn oversized_payload_drops_tool_response() {
+    let (addr, rx) = server(r#"{"context":null}"#);
+    let big = "a".repeat(mpluscode_core::hooks::MAX_PAYLOAD + 10);
+    let input = serde_json::json!({"session_id":"s","tool_response": big}).to_string();
+    let (_, code, _) = run("PostToolUse", Some(&addr), Some("t"), input.as_bytes());
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
+    assert_eq!(v["payload"]["session_id"], "s");
+    assert!(v["payload"].get("tool_response").is_none());
+}
+
+#[test]
+fn oversized_non_json_sends_nothing() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
+    let addr = l.local_addr().unwrap().to_string();
+    let big = vec![b'x'; mpluscode_core::hooks::MAX_PAYLOAD + 10];
+    let (out, code, _) = run("PostToolUse", Some(&addr), Some("t"), &big);
+    assert_eq!((out.as_str(), code), ("", 0));
+    assert!(l.accept().is_err());
+}
