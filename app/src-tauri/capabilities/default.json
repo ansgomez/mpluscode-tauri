@@ -1,7 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "windows": [
+  "description": "The app page only (webview `main`). The deck webview (`deck`) gets nothing.",
+  "webviews": [
     "main"
   ],
   "permissions": [

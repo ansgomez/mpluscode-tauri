@@ -107,6 +107,8 @@ pub enum AppEvent {
     HooksUnreachable,
     /// Hooks arrived after `HooksUnreachable` was reported: the notice was a false alarm.
     HooksReachable,
+    /// The HTML deck moved to `slide` by itself (its slide beacon).
+    DeckSlide { deck_index: usize, slide: usize },
 }
 
 impl AppEvent {
@@ -118,6 +120,7 @@ impl AppEvent {
             AppEvent::BuildStatus(_) => "build-status",
             AppEvent::HooksUnreachable => "hooks-unreachable",
             AppEvent::HooksReachable => "hooks-reachable",
+            AppEvent::DeckSlide { .. } => "deck-slide",
         }
     }
 
@@ -128,6 +131,7 @@ impl AppEvent {
             AppEvent::CourseChanged(c) => serde_json::to_value(c),
             AppEvent::BuildStatus(b) => serde_json::to_value(b),
             AppEvent::HooksUnreachable | AppEvent::HooksReachable => Ok(Value::Null),
+            AppEvent::DeckSlide { deck_index, slide } => Ok(serde_json::json!({ "deck_index": deck_index, "slide": slide })),
         }
         .unwrap_or(Value::Null)
     }
@@ -597,6 +601,18 @@ impl Session {
             self.ensure_built(d);
         }
         Ok(())
+    }
+
+    /// The HTML deck reports `slide` (its beacon): the open deck's selection follows, and the
+    /// window hears of it (`deck-slide`). Nothing happens without an open deck.
+    pub fn deck_slide(&self, slide: usize) {
+        let deck = {
+            let mut st = self.st();
+            let Some(d) = st.deck.filter(|_| st.course.is_some()) else { return };
+            st.slide = Some(slide);
+            d
+        };
+        self.sink.emit(AppEvent::DeckSlide { deck_index: deck, slide });
     }
 
     pub fn deck_slides(&self, deck: usize) -> Result<Vec<SlideView>, String> {
@@ -1564,6 +1580,31 @@ mod tests {
         assert_eq!(fx.runs.kinds(), [(1, BuildKind::Pdf), (1, BuildKind::Html)]);
         // No selection: the context line says so.
         assert!(fx.s.context().starts_with("M+Code: no deck is open."));
+    }
+
+    /// The deck's slide beacon moves the selection of the open deck and tells the window.
+    #[test]
+    fn deck_slide_beacon_selects_and_emits() {
+        let fx = marp_fixture();
+        // No course: nothing.
+        fx.s.deck_slide(2);
+        assert!(!fx.rec.all().iter().any(|e| matches!(e, AppEvent::DeckSlide { .. })));
+        fx.s.open_folder(&fx.root()).unwrap();
+        fx.s.select(Some(1), Some(1)).unwrap();
+        assert!(fx.s.context().contains("One"), "{}", fx.s.context());
+        fx.s.deck_slide(3);
+        assert!(fx.s.context().contains("Three"), "{}", fx.s.context());
+        let got: Vec<_> = fx.rec.all().into_iter().filter(|e| matches!(e, AppEvent::DeckSlide { .. })).collect();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].name(), "deck-slide");
+        assert_eq!(got[0].payload(), serde_json::json!({ "deck_index": 1, "slide": 3 }));
+        // Through the `mpc` handler's beacon path: garbage leaves the selection alone.
+        let r = crate::serve::slide_beacon(Some("n=%23x"), |n| fx.s.deck_slide(n));
+        assert_eq!(r.status(), tauri::http::StatusCode::BAD_REQUEST);
+        assert!(fx.s.context().contains("Three"));
+        let r = crate::serve::slide_beacon(Some("n=%232"), |n| fx.s.deck_slide(n));
+        assert_eq!(r.status(), tauri::http::StatusCode::NO_CONTENT);
+        assert!(fx.s.context().contains("Two"), "{}", fx.s.context());
     }
 
     #[test]

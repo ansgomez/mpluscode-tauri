@@ -1,6 +1,7 @@
-//! Main-window navigation guard: the window only ever shows the app itself. Deck HTML (served
-//! by the `mpc` scheme, which Tauri treats as a local origin) must never become the main
-//! frame, where it would get the app's IPC.
+//! Navigation and IPC rules. The main webview only ever shows the app itself: deck HTML
+//! (served by the `mpc` scheme, which Tauri treats as a local origin) must never load there,
+//! where it would get the app's permissions. Deck HTML runs in its own webview (`deck`, see
+//! `deck`), which has no permissions and may only show `mpc` pages.
 
 use tauri::Url;
 
@@ -32,11 +33,30 @@ pub fn same_origin(a: &Url, b: &Url) -> bool {
         && a.port_or_known_default() == b.port_or_known_default()
 }
 
-/// An IPC request may run an app command: its `Origin` header (set by the webview, not by page
-/// script) is one of the app's own origins. The deck iframe (opaque origin: `null`) and any
-/// request without the header are refused.
-pub fn is_app_ipc_origin(origin: Option<&str>, app_origins: &[Url]) -> bool {
-    origin.and_then(|o| Url::parse(o).ok()).is_some_and(|o| app_origins.iter().any(|a| same_origin(a, &o)))
+/// The main webview's label (the app page; the only one with app permissions).
+pub const MAIN: &str = "main";
+/// The deck webview's label (HTML decks; no permissions, no commands).
+pub const DECK: &str = "deck";
+
+/// An IPC request may run an app command: it comes from the main webview. The label is the
+/// one Tauri gave the webview the request arrived from (Rust side); page script cannot set it.
+pub fn is_allowed_invoke(webview_label: &str) -> bool {
+    webview_label == MAIN
+}
+
+/// A deck URL: a file served by the `mpc` scheme (`mpc://localhost/…`, on Windows
+/// `http://mpc.localhost/…`).
+pub fn is_deck_url(url: &Url) -> bool {
+    match url.scheme() {
+        "mpc" => url.host_str() == Some("localhost"),
+        "http" => url.host_str() == Some("mpc.localhost"),
+        _ => false,
+    }
+}
+
+/// The deck webview may show `url`: deck files and `about:blank` (no deck) only.
+pub fn is_allowed_deck_navigation(url: &Url) -> bool {
+    is_deck_url(url) || (url.scheme() == "about" && url.path() == "blank")
 }
 
 /// An external page to show in the system browser instead.
@@ -60,16 +80,15 @@ pub fn app_url(dev_url: Option<&Url>) -> Url {
     })
 }
 
-/// The guard as a plugin.
+/// The main webview's guard as a plugin (plugins see every webview; the deck webview has its
+/// own guard, `is_allowed_deck_navigation`, set on its builder).
 ///
-/// - Windows (WebView2): the navigation hook sees main-frame navigations only, so it enforces
-///   `is_allowed_main_navigation` directly.
-/// - macOS and Linux (WebKit): the hook also sees the deck iframe's navigations (its `mpc` page,
-///   embedded videos), which must go through. There the deck iframe's `sandbox` (no top
-///   navigation, no popups) keeps deck pages out of the main frame, and the page-load hook (main
-///   frame only) sends any other main-frame page back to the app before it runs.
+/// - The navigation hook enforces `is_allowed_main_navigation` on every platform. The main page
+///   has no frames (its CSP has `frame-src 'none'`), so on WebKit, where the hook also sees
+///   subframe navigations, nothing legitimate is refused.
+/// - The page-load hook sends any other page that still starts loading back to the app.
 ///
-/// External http(s) links that reach the main frame open in the system browser.
+/// External http(s) links that reach the main webview open in the system browser.
 pub fn guard<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
     use tauri::webview::PageLoadEvent;
     use tauri::Manager;
@@ -89,7 +108,7 @@ pub fn guard<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
     }
     tauri::plugin::Builder::new("nav-guard")
         .on_navigation(|webview, url| {
-            if !cfg!(windows) || is_allowed_main_navigation(url, &app_origins(dev(webview).as_ref())) {
+            if webview.label() != MAIN || is_allowed_main_navigation(url, &app_origins(dev(webview).as_ref())) {
                 return true;
             }
             open(webview, url);
@@ -97,7 +116,7 @@ pub fn guard<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
         })
         .on_page_load(|webview, payload| {
             let dev = dev(webview);
-            if payload.event() != PageLoadEvent::Started || is_allowed_main_navigation(payload.url(), &app_origins(dev.as_ref())) {
+            if webview.label() != MAIN || payload.event() != PageLoadEvent::Started || is_allowed_main_navigation(payload.url(), &app_origins(dev.as_ref())) {
                 return;
             }
             eprintln!("M+Code: blocked the main window from showing {}", payload.url());
@@ -138,26 +157,37 @@ mod tests {
         assert!(is_allowed_main_navigation(&u("tauri://localhost/"), &o));
     }
 
-    /// App commands run only for requests whose `Origin` header is the app's own page: never
-    /// for the deck iframe (`null` without allow-same-origin, `mpc` with it), never without one.
+    /// App commands run only for the main webview, by the label Tauri gives the webview the
+    /// request came from: never for the deck webview (or any other).
     #[test]
-    fn ipc_only_from_the_app_origin() {
-        let dev = u("http://localhost:5173/");
-        let o = app_origins(Some(&dev));
-        let ok = |s: Option<&str>| is_app_ipc_origin(s, &o);
-        assert!(ok(Some("http://localhost:5173")));
-        assert!(ok(Some("tauri://localhost")));
-        assert!(ok(Some("http://tauri.localhost")));
-        assert!(!ok(Some("null")));
-        assert!(!ok(Some("mpc://localhost")));
-        assert!(!ok(Some("http://mpc.localhost")));
-        assert!(!ok(Some("http://localhost:5174")));
-        assert!(!ok(Some("https://example.com")));
-        assert!(!ok(Some("")));
-        assert!(!ok(Some("not a url")));
-        assert!(!ok(None));
-        // Without a dev server (release builds) its origin is foreign.
-        assert!(!is_app_ipc_origin(Some("http://localhost:5173"), &app_origins(None)));
+    fn invoke_only_from_the_main_webview() {
+        assert!(is_allowed_invoke("main"));
+        assert!(!is_allowed_invoke("deck"));
+        assert!(!is_allowed_invoke(""));
+        assert!(!is_allowed_invoke("Main"));
+        assert!(!is_allowed_invoke("main "));
+    }
+
+    /// The deck webview stays on `mpc` (both scheme forms) or `about:blank`.
+    #[test]
+    fn the_deck_may_only_show_mpc_pages() {
+        let ok = |s: &str| is_allowed_deck_navigation(&u(s));
+        assert!(ok("mpc://localhost/l/a/a.html"));
+        assert!(ok("mpc://localhost/l/a/a.html?v=1#3"));
+        assert!(ok("http://mpc.localhost/l/a/a.html#2"));
+        assert!(ok("about:blank"));
+        assert!(!ok("about:srcdoc"));
+        assert!(!ok("https://mpc.localhost/a.html"));
+        assert!(!ok("mpc://evil/a.html"));
+        assert!(!ok("http://mpc.localhost.evil.example/a.html"));
+        assert!(!ok("tauri://localhost/"));
+        assert!(!ok("http://tauri.localhost/"));
+        assert!(!ok("http://localhost:5173/"));
+        assert!(!ok("https://example.com/"));
+        assert!(!ok("file:///etc/passwd"));
+        assert!(!ok("data:text/html,x"));
+        assert!(is_deck_url(&u("mpc://localhost/a.html")));
+        assert!(!is_deck_url(&u("about:blank")));
     }
 
     #[test]

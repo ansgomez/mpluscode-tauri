@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
 import {
   applyReload,
   buildStatusText,
@@ -8,7 +8,10 @@ import {
   groupDecks,
   landing,
   servePath,
-  slideFromMessage,
+  beaconSlide,
+  debounce,
+  deckRect,
+  sameDeckRect,
   mostVisiblePage,
   nextDeck,
   nextSlide,
@@ -137,19 +140,52 @@ describe('slide navigation (as Swift SlideNavigation)', () => {
   })
 })
 
-describe('HTML deck messages (mpc-slide)', () => {
-  test('a slide message maps through the fragment, clamped', () => {
-    expect(slideFromMessage({ type: 'mpc-slide', hash: '#4' }, 10)).toBe(4)
-    expect(slideFromMessage({ type: 'mpc-slide', hash: '#4.2' }, 10)).toBe(4)
-    expect(slideFromMessage({ type: 'mpc-slide', hash: '#40' }, 10)).toBe(10)
+describe('HTML deck view (child webview over the viewer)', () => {
+  test('a slide the deck reports (its beacon) is clamped to the deck', () => {
+    expect(beaconSlide(4, 10)).toBe(4)
+    expect(beaconSlide(40, 10)).toBe(10)
+    expect(beaconSlide(0, 10)).toBeNull()
+    expect(beaconSlide(2.5, 10)).toBeNull()
+    expect(beaconSlide(3, 0)).toBeNull()
   })
-  test('anything else is ignored', () => {
-    expect(slideFromMessage({ type: 'mpc-slide', hash: '' }, 10)).toBeNull()
-    expect(slideFromMessage({ type: 'other', hash: '#2' }, 10)).toBeNull()
-    expect(slideFromMessage({ type: 'mpc-slide', hash: 3 }, 10)).toBeNull()
-    expect(slideFromMessage('mpc-slide', 10)).toBeNull()
-    expect(slideFromMessage(null, 10)).toBeNull()
-    expect(slideFromMessage({ type: 'mpc-slide', hash: '#2' }, 0)).toBeNull()
+  test('the viewer rectangle is reported, or null when hidden', () => {
+    const box = { left: 261, top: 64.5, width: 640, height: 480 }
+    expect(deckRect(box, false)).toEqual({ x: 261, y: 64.5, width: 640, height: 480 })
+    // A dialog or menu over the viewer, no element, or an empty box: hidden.
+    expect(deckRect(box, true)).toBeNull()
+    expect(deckRect(null, false)).toBeNull()
+    expect(deckRect({ ...box, width: 0 }, false)).toBeNull()
+    expect(deckRect({ ...box, height: 0 }, false)).toBeNull()
+  })
+  test('unchanged rectangles are not reported again', () => {
+    const a = { x: 1, y: 2, width: 3, height: 4 }
+    expect(sameDeckRect(a, { ...a })).toBe(true)
+    expect(sameDeckRect(null, null)).toBe(true)
+    expect(sameDeckRect(a, null)).toBe(false)
+    expect(sameDeckRect(null, a)).toBe(false)
+    expect(sameDeckRect(a, { ...a, width: 5 })).toBe(false)
+    expect(sameDeckRect(a, { ...a, x: 0 })).toBe(false)
+  })
+  test('debounce: one call with the last arguments after a quiet period; cancel drops it', () => {
+    vi.useFakeTimers()
+    try {
+      const calls: number[] = []
+      const d = debounce((n: number) => calls.push(n), 30)
+      d(1)
+      d(2)
+      vi.advanceTimersByTime(29)
+      d(3)
+      vi.advanceTimersByTime(29)
+      expect(calls).toEqual([])
+      vi.advanceTimersByTime(1)
+      expect(calls).toEqual([3])
+      d(4)
+      d.cancel()
+      vi.advanceTimersByTime(100)
+      expect(calls).toEqual([3])
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 

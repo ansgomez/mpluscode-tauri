@@ -9,9 +9,12 @@ use tauri::http::{header, Response, StatusCode};
 /// The scheme name (`mpc://localhost/…`, on Windows `http://mpc.localhost/…`).
 pub const SCHEME: &str = "mpc";
 
-/// Reports the Marp hash to the parent window and follows its `mpc-goto` messages. The
-/// history wrappers catch hash updates that bespoke makes without a `hashchange`.
-pub const SLIDE_SCRIPT: &str = r##"<script>(function(){function post(){try{parent.postMessage({type:"mpc-slide",hash:location.hash},"*")}catch(e){}}addEventListener("load",post);addEventListener("hashchange",post);["replaceState","pushState"].forEach(function(n){var o=history[n];history[n]=function(){var r=o.apply(this,arguments);post();return r}});addEventListener("message",function(e){if(e.source!==parent)return;var d=e.data;if(d&&d.type==="mpc-goto"&&typeof d.n==="number"&&d.n>=1){location.hash="#"+Math.floor(d.n)}})})();</script>"##;
+/// Reports the Marp hash (the slide) to the app without Tauri IPC: a request to the beacon
+/// path of the page's own `mpc` origin (`SLIDE_BEACON`; the deck CSP allows that path and no
+/// other fetch). An image load is the fallback if fetch fails. The history wrappers catch hash
+/// updates that bespoke makes without a `hashchange`. The app moves the deck by setting
+/// `location.hash` from Rust (`deck::goto_script`); the page listens to nothing.
+pub const SLIDE_SCRIPT: &str = r##"<script>(function(){var last=null;function post(){var h=location.hash;if(!h||h===last)return;last=h;var u="/__mpc/slide?n="+encodeURIComponent(location.hash);function img(){new Image().src=u}try{fetch(u,{cache:"no-store"}).catch(img)}catch(e){img()}}addEventListener("load",post);addEventListener("hashchange",post);["replaceState","pushState"].forEach(function(n){var o=history[n];history[n]=function(){var r=o.apply(this,arguments);post();return r}})})();</script>"##;
 
 /// The folder the viewer may read: the course root, except when that is the user's home or a
 /// filesystem root, or holds the home folder (a dotfiles repo or a stray `AGENTS.md`): then only
@@ -199,27 +202,51 @@ pub fn is_app_origin(origin: &str, app_origins: &[tauri::Url]) -> bool {
 }
 
 /// The Content-Security-Policy of deck HTML documents. The deck may run its inline scripts and
-/// styles (Marp) and load local fonts, images and media; it may not fetch, post forms or embed
-/// frames, so it cannot send course files anywhere. Remote images stay allowed (decks embed
-/// them; a deck could encode data in an image URL: accepted risk). The deck's origin is opaque
-/// (sandbox without allow-same-origin), so `'self'` would match nothing: the scheme is named.
+/// styles (Marp) and load local fonts, images and media; it may not fetch (except its slide
+/// beacon, `SLIDE_BEACON`, in both forms of the `mpc` origin), post forms or embed frames, so it
+/// cannot send course files anywhere. Remote images stay allowed (decks embed them; a deck could
+/// encode data in an image URL: accepted risk). The scheme is named rather than `'self'`, as
+/// before, so the policy reads the same on every platform.
 pub const DECK_CSP: &str = "default-src 'none'; \
 script-src 'unsafe-inline' mpc: http://mpc.localhost; \
 style-src 'unsafe-inline' mpc: http://mpc.localhost data: blob:; \
 font-src mpc: http://mpc.localhost data: blob:; \
 img-src mpc: http://mpc.localhost data: blob: https:; \
 media-src mpc: http://mpc.localhost data: blob:; \
-connect-src 'none'; form-action 'none'; frame-src 'none'";
+connect-src mpc://localhost/__mpc/slide http://mpc.localhost/__mpc/slide; form-action 'none'; frame-src 'none'";
 
-/// A type the deck iframe loads as a subresource, possibly in CORS mode (fonts, module
-/// scripts, `crossorigin` images and media): answered for its opaque origin (`null`).
-fn is_deck_subresource(ty: &str) -> bool {
-    ty.starts_with("font/")
-        || ty.starts_with("image/")
-        || ty.starts_with("video/")
-        || ty.starts_with("audio/")
-        || ty.starts_with("text/css")
-        || ty.starts_with("text/javascript")
+/// The path the deck page requests to report its slide (`?n=<location.hash>`).
+pub const SLIDE_BEACON: &str = "/__mpc/slide";
+
+/// The slide a beacon query names (`n=%234`, `n=4`, `n=%234.2`: slide 4); None for anything
+/// else.
+pub fn beacon_slide(query: Option<&str>) -> Option<usize> {
+    let raw = query?.split('&').find_map(|kv| kv.strip_prefix("n="))?;
+    let hash = percent_decode(raw)?;
+    let frag = hash.strip_prefix('#').unwrap_or(&hash);
+    // `4` or `4.2` (a fragment step of slide 4).
+    let (num, step) = frag.split_once('.').map_or((frag, None), |(a, b)| (a, Some(b)));
+    let digits = |s: &str| !s.is_empty() && s.len() <= 6 && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(num) || step.is_some_and(|s| !digits(s)) {
+        return None;
+    }
+    num.parse().ok().filter(|&n| n >= 1)
+}
+
+/// Answers a slide beacon: 204 after reporting a valid slide, 400 (and no report) otherwise.
+pub fn slide_beacon(query: Option<&str>, report: impl FnOnce(usize)) -> Response<Vec<u8>> {
+    let status = match beacon_slide(query) {
+        Some(n) => {
+            report(n);
+            StatusCode::NO_CONTENT
+        }
+        None => StatusCode::BAD_REQUEST,
+    };
+    Response::builder()
+        .status(status)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Vec::new())
+        .unwrap_or_default()
 }
 
 /// The response for a request (parts of at most `MAX_CHUNK` bytes).
@@ -247,12 +274,11 @@ pub fn respond_with(served: &Served, req: &Req, app_origins: &[tauri::Url], max_
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::ACCEPT_RANGES, "bytes");
-    // The app page (PDF fetches) gets CORS; the deck (opaque origin `null`) only for its
-    // subresources, below.
+    // The app page (PDF fetches) gets CORS. The deck page is of the `mpc` origin itself: its
+    // loads are same-origin.
     if let Some(o) = req.origin.filter(|o| is_app_origin(o, app_origins)) {
         builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, o).header(header::VARY, "Origin");
     }
-    let deck_cors = req.origin == Some("null");
     let fail = |b: tauri::http::response::Builder, status: StatusCode| b.status(status).header(header::CONTENT_TYPE, "text/plain").body(Vec::new());
     let response = (|| {
         let f = match served.resolve(req.path) {
@@ -261,9 +287,6 @@ pub fn respond_with(served: &Served, req: &Req, app_origins: &[tauri::Url], max_
         };
         let ty = content_type(&f);
         let mut builder = builder.header(header::CONTENT_TYPE, ty);
-        if deck_cors && is_deck_subresource(ty) {
-            builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "null").header(header::VARY, "Origin");
-        }
         let Ok(len) = std::fs::metadata(&f).map(|m| m.len()) else { return fail(builder, StatusCode::NOT_FOUND) };
         let html = ty.starts_with("text/html");
         if html {
@@ -406,6 +429,16 @@ mod tests {
         assert!(out.ends_with(b"</body>"));
     }
 
+    /// The deck page reports its slide by requesting the beacon path of its own origin (no
+    /// Tauri IPC, no postMessage to a parent) and listens to nobody.
+    #[test]
+    fn the_slide_script_reports_through_the_beacon_only() {
+        assert!(SLIDE_SCRIPT.contains("\"/__mpc/slide?n=\"+encodeURIComponent(location.hash)"), "{SLIDE_SCRIPT}");
+        for gone in ["postMessage", "parent", "addEventListener(\"message\"", "mpc-goto", "__TAURI", "invoke"] {
+            assert!(!SLIDE_SCRIPT.contains(gone), "{gone} in {SLIDE_SCRIPT}");
+        }
+    }
+
     #[test]
     fn responses_have_type_no_store_and_the_script_in_html() {
         let d = tempfile::tempdir().unwrap();
@@ -420,7 +453,8 @@ mod tests {
         assert_eq!(r.status(), StatusCode::OK);
         assert_eq!(r.headers()[header::CONTENT_TYPE], "text/html; charset=utf-8");
         assert_eq!(r.headers()[header::CACHE_CONTROL], "no-store");
-        assert!(String::from_utf8_lossy(r.body()).contains("mpc-slide"));
+        let body = String::from_utf8_lossy(r.body()).to_string();
+        assert!(body.contains(SLIDE_SCRIPT));
         let r = get("/d.pdf");
         assert_eq!(r.headers()[header::CONTENT_TYPE], "application/pdf");
         assert_eq!(r.body(), b"%PDF");
@@ -455,13 +489,12 @@ mod tests {
         assert!(!is_app_origin("http://localhost:5174", &o));
     }
 
-    /// The deck iframe has an opaque origin (no `allow-same-origin`): its CORS loads (fonts,
-    /// module scripts, `crossorigin` media) come with `Origin: null`. Its subresources answer
-    /// them; documents, PDFs and other files (Markdown, `AGENTS.md`) do not.
+    /// The deck is a page of the `mpc` origin in its own webview: its loads are same-origin and
+    /// need no CORS. An opaque origin (`null`, any sandboxed frame) gets no CORS answer at all.
     #[test]
-    fn cors_answers_the_opaque_deck_origin_for_subresources_only() {
+    fn no_cors_for_the_opaque_origin() {
         let d = tempfile::tempdir().unwrap();
-        for f in ["f.woff2", "f.ttf", "s.css", "m.js", "i.png", "i.svg", "v.mp4", "a.mp3", "d.html", "d.pdf", "AGENTS.md"] {
+        for f in ["f.woff2", "s.css", "m.js", "i.png", "v.mp4", "d.html", "d.pdf", "AGENTS.md"] {
             put(&d.path().join(f), "x");
         }
         let s = Served::default();
@@ -471,19 +504,16 @@ mod tests {
             let r = respond(&s, &Req { path, range: None, origin }, &o);
             r.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).map(|v| v.to_str().unwrap().to_string())
         };
-        for f in ["/f.woff2", "/f.ttf", "/s.css", "/m.js", "/i.png", "/i.svg", "/v.mp4", "/a.mp3"] {
-            assert_eq!(acao(f, Some("null")).as_deref(), Some("null"), "{f}");
-            assert_eq!(acao(f, Some("https://evil.example")), None, "{f}");
-        }
-        for f in ["/d.html", "/d.pdf", "/AGENTS.md"] {
+        for f in ["/f.woff2", "/s.css", "/m.js", "/i.png", "/v.mp4", "/d.html", "/d.pdf", "/AGENTS.md"] {
             assert_eq!(acao(f, Some("null")), None, "{f}");
+            assert_eq!(acao(f, Some("mpc://localhost")), None, "{f}");
         }
         // The app page still gets its PDFs.
         assert_eq!(acao("/d.pdf", Some("tauri://localhost")).as_deref(), Some("tauri://localhost"));
     }
 
-    /// Deck HTML (shared repos, agent edits) must not send course files anywhere: no fetch,
-    /// forms or frames; inline scripts and styles (Marp) and local resources only; remote
+    /// Deck HTML (shared repos, agent edits) must not send course files anywhere: no fetch
+    /// (except the slide beacon), forms or frames; inline scripts and styles (Marp) and local resources only; remote
     /// images are allowed (decks embed them; accepted risk).
     #[test]
     fn html_documents_carry_a_restrictive_csp() {
@@ -512,7 +542,8 @@ mod tests {
             assert_eq!(a, b, "{k} in {csp}");
         };
         has("default-src", &["'none'"]);
-        has("connect-src", &["'none'"]);
+        // The slide beacon is the one thing the deck may request (same `mpc` origin, that path).
+        has("connect-src", &["mpc://localhost/__mpc/slide", "http://mpc.localhost/__mpc/slide"]);
         has("form-action", &["'none'"]);
         has("frame-src", &["'none'"]);
         has("script-src", &["'unsafe-inline'", "mpc:", "http://mpc.localhost"]);
@@ -523,6 +554,35 @@ mod tests {
         assert!(!csp.contains("'unsafe-eval'") && !csp.contains('*'), "{csp}");
         // Only documents get it.
         assert!(get("/f.woff2").headers().get(header::CONTENT_SECURITY_POLICY).is_none());
+    }
+
+    #[test]
+    fn beacon_queries() {
+        assert_eq!(beacon_slide(Some("n=%234")), Some(4));
+        assert_eq!(beacon_slide(Some("n=4")), Some(4));
+        assert_eq!(beacon_slide(Some("n=%2312.3")), Some(12));
+        assert_eq!(beacon_slide(Some("x=1&n=%232")), Some(2));
+        for bad in [None, Some(""), Some("n="), Some("n=%23"), Some("n=0"), Some("n=%230"), Some("n=abc"), Some("n=4abc"),
+            Some("n=-1"), Some("n=%23%2F4"), Some("n=4;alert(1)"), Some("n=99999999999999999999"), Some("m=4"), Some("n=4.x"), Some("n=%FF")]
+        {
+            assert_eq!(beacon_slide(bad), None, "{bad:?}");
+        }
+    }
+
+    /// A valid slide is reported once and answered 204; garbage gets 400 and no report.
+    #[test]
+    fn slide_beacon_reports_valid_slides_only() {
+        let mut got = Vec::new();
+        let r = slide_beacon(Some("n=%233"), |n| got.push(n));
+        assert_eq!(r.status(), StatusCode::NO_CONTENT);
+        assert!(r.body().is_empty());
+        assert_eq!(r.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(got, [3]);
+        for bad in [Some("n=%23x"), Some("n="), None] {
+            let r = slide_beacon(bad, |n| got.push(n));
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad:?}");
+        }
+        assert_eq!(got, [3], "no report for garbage");
     }
 
     #[test]
@@ -580,7 +640,7 @@ mod tests {
         // HTML is always whole (the injected script changes its length).
         let r = get("/d.html", Some("bytes=0-3"));
         assert_eq!(r.status(), StatusCode::OK);
-        assert!(String::from_utf8_lossy(r.body()).contains("mpc-slide"));
+        assert!(String::from_utf8_lossy(r.body()).contains(SLIDE_SCRIPT));
     }
 
     #[test]

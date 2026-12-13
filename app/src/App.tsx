@@ -321,6 +321,8 @@ export default function App() {
           {current ? (
             <Viewer
               deck={current}
+              deckIndex={deck!}
+              covered={showSettings || showRecent}
               mode={pdfProject ? 'pdf' : mode}
               onMode={onMode}
               slide={slide}

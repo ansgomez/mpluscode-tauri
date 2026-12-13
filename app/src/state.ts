@@ -192,12 +192,47 @@ export function cacheBust(url: string, version: number): string {
   return `${url}${url.includes('?') ? '&' : '?'}v=${version}`
 }
 
-/** The slide an HTML deck reports (`{type: "mpc-slide", hash}` from the served page's script). */
-export function slideFromMessage(data: unknown, slideCount: number): number | null {
-  if (typeof data !== 'object' || data === null) return null
-  const m = data as { type?: unknown; hash?: unknown }
-  if (m.type !== 'mpc-slide' || typeof m.hash !== 'string') return null
-  return slideFromFragment(m.hash, slideCount)
+/** The slide the HTML deck reports through its beacon (`deck-slide`), clamped; null if none. */
+export function beaconSlide(n: number, slideCount: number): number | null {
+  if (!Number.isInteger(n) || n < 1) return null
+  return slideFromFragment(String(n), slideCount)
+}
+
+/** Where the deck webview goes: the viewer area in CSS pixels (relative to the main page). */
+export interface DeckRect {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+/** The deck rectangle for the viewer's box; null (hidden) when covered, missing or empty. */
+export function deckRect(box: { left: number; top: number; width: number; height: number } | null, covered: boolean): DeckRect | null {
+  if (covered || !box || box.width <= 0 || box.height <= 0) return null
+  return { x: box.left, y: box.top, width: box.width, height: box.height }
+}
+
+/** Both null, or the same rectangle. */
+export function sameDeckRect(a: DeckRect | null, b: DeckRect | null): boolean {
+  if (a === null || b === null) return a === b
+  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
+}
+
+/** `f` called once, with the last arguments, `ms` after the last call; `cancel` drops it. */
+export function debounce<A extends unknown[]>(f: (...args: A) => void, ms: number): ((...args: A) => void) & { cancel: () => void } {
+  let timer: ReturnType<typeof setTimeout> | null = null
+  const cancel = () => {
+    if (timer !== null) clearTimeout(timer)
+    timer = null
+  }
+  const d = (...args: A) => {
+    cancel()
+    timer = setTimeout(() => {
+      timer = null
+      f(...args)
+    }, ms)
+  }
+  return Object.assign(d, { cancel })
 }
 
 /**

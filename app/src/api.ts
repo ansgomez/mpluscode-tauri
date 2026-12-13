@@ -3,7 +3,7 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { open } from '@tauri-apps/plugin-dialog'
-import { servePath, type BuildStatus, type CourseSettings, type CourseView, type SlideView, type TurnEnded } from './state'
+import { servePath, type BuildStatus, type DeckRect, type CourseSettings, type CourseView, type SlideView, type TurnEnded } from './state'
 
 // Command arguments are camelCase on this side (Tauri maps them to the Rust snake_case names).
 
@@ -24,6 +24,19 @@ export const api = {
   buildLog: () => invoke<string>('build_log'),
   /** Puts the context line on the clipboard (the backend writes it). */
   copyContext: () => invoke<void>('copy_context'),
+
+  // The deck webview (HTML decks). In call order: a later call never overtakes an earlier one.
+  deckLoad: (url: string | null, slide: number) => inOrder(() => invoke<void>('deck_load', { url, slide })),
+  deckGoto: (slide: number) => inOrder(() => invoke<void>('deck_goto', { slide })),
+  deckBounds: (rect: DeckRect | null) => inOrder(() => invoke<void>('deck_bounds', { rect })),
+}
+
+let deckQueue: Promise<unknown> = Promise.resolve()
+/** Runs `f` after the deck calls before it have settled. */
+function inOrder<T>(f: () => Promise<T>): Promise<T> {
+  const p = deckQueue.then(f, f)
+  deckQueue = p.catch(() => {})
+  return p
 }
 
 /** The folder picked in the system dialog, or null. */
@@ -52,6 +65,8 @@ export interface Events {
   buildStatus: (b: BuildStatus) => void
   hooksUnreachable: () => void
   hooksReachable: () => void
+  /** The HTML deck moved to `slide` by itself (its slide beacon). */
+  deckSlide: (e: { deck_index: number; slide: number }) => void
 }
 
 /** Subscribes to the given events; the returned function unsubscribes. */
@@ -66,6 +81,7 @@ export function subscribe(h: Partial<Events>): () => void {
   on('file-changed', h.fileChanged)
   on('course-changed', h.courseChanged)
   on('build-status', h.buildStatus)
+  on('deck-slide', h.deckSlide)
   on<null>('hooks-unreachable', h.hooksUnreachable && (() => h.hooksUnreachable!()))
   on<null>('hooks-reachable', h.hooksReachable && (() => h.hooksReachable!()))
   return () => pending.forEach((p) => p.then((u) => u()))

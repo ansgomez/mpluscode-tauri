@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod builds;
 pub mod commands;
+pub mod deck;
 pub mod hook_server;
 pub mod nav;
 pub mod pty;
@@ -57,6 +58,30 @@ async fn agent_resize(state: AppStateRef<'_>, cols: u16, rows: u16) -> Result<()
     state.resize_agent(cols, rows)
 }
 
+/// Shows the deck page `url` (an `mpc` URL; null: none) at `slide` in the deck webview.
+#[tauri::command]
+async fn deck_load(app: AppHandle, deck: State<'_, Arc<deck::Deck>>, url: Option<String>, slide: u32) -> Result<(), String> {
+    let d = deck.inner().clone();
+    // Off the async runtime: creating the webview waits for the main thread.
+    tauri::async_runtime::spawn_blocking(move || d.load(&app, url.as_deref(), slide))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Moves the deck to `slide` (an integer: the script is built from it).
+#[tauri::command]
+async fn deck_goto(deck: State<'_, Arc<deck::Deck>>, slide: u32) -> Result<(), String> {
+    deck.goto(slide);
+    Ok(())
+}
+
+/// Places the deck webview over the viewer area (`rect` in CSS pixels); null hides it.
+#[tauri::command]
+async fn deck_bounds(deck: State<'_, Arc<deck::Deck>>, rect: Option<deck::ViewerRect>) -> Result<(), String> {
+    deck.set_bounds(rect);
+    Ok(())
+}
+
 #[tauri::command]
 async fn agent_stop(state: AppStateRef<'_>) -> Result<(), String> {
     state.stop_agent();
@@ -78,13 +103,17 @@ pub fn run() {
         commands::rebuild,
         commands::build_log,
         commands::copy_context,
+        deck_load,
+        deck_goto,
+        deck_bounds,
     ]);
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(nav::guard())
-        // The viewer's files: only the open course's (see `serve`).
+        // The viewer's files: only the open course's (see `serve`). Plus the deck webview's slide
+        // beacon (`serve::SLIDE_BEACON`), which it uses instead of IPC.
         .register_asynchronous_uri_scheme_protocol(serve::SCHEME, |ctx, request, responder| {
             let app = ctx.app_handle();
             let session = app.try_state::<Arc<Session>>().map(|s| s.inner().clone());
@@ -92,16 +121,19 @@ pub fn run() {
             let header = |h: tauri::http::HeaderName| request.headers().get(h).and_then(|v| v.to_str().ok()).map(str::to_string);
             let (range, origin) = (header(tauri::http::header::RANGE), header(tauri::http::header::ORIGIN));
             let path = request.uri().path().to_string();
+            let query = request.uri().query().map(str::to_string);
+            let from_deck = ctx.webview_label() == nav::DECK;
             std::thread::spawn(move || {
+                let status = |code| tauri::http::Response::builder().status(code).body(Vec::new()).unwrap_or_default();
                 let response = match session {
+                    // Only the deck webview reports slides.
+                    Some(_) if path == serve::SLIDE_BEACON && !from_deck => status(tauri::http::StatusCode::FORBIDDEN),
+                    Some(s) if path == serve::SLIDE_BEACON => serve::slide_beacon(query.as_deref(), |n| s.deck_slide(n)),
                     Some(s) => {
                         let req = serve::Req { path: &path, range: range.as_deref(), origin: origin.as_deref() };
                         serve::respond(s.served(), &req, &origins)
                     }
-                    None => tauri::http::Response::builder()
-                        .status(tauri::http::StatusCode::SERVICE_UNAVAILABLE)
-                        .body(Vec::new())
-                        .unwrap_or_default(),
+                    None => status(tauri::http::StatusCode::SERVICE_UNAVAILABLE),
                 };
                 responder.respond(response);
             });
@@ -113,17 +145,18 @@ pub fn run() {
             session.install();
             app.manage(state);
             app.manage(session);
+            app.manage(Arc::new(deck::Deck::default()));
             Ok(())
         })
-        // App commands only for the app page. Tauri counts every registered scheme (`mpc`) as
-        // a local origin, and WebView2 injects the IPC script into the deck iframe too. The
-        // iframe's origin is opaque (its requests carry `Origin: null`, which Tauri's IPC
-        // protocol already refuses); this check stays in case that ever changes.
+        // App commands only for the main webview. The label is the one Tauri gave the webview the
+        // request arrived from, not anything the page sends (headers such as `Origin` can be
+        // forged on the postMessage IPC path). The deck webview gets Tauri's IPC script like any
+        // webview, so this is what refuses it; plugin commands are refused by the capability,
+        // which names the `main` webview only.
         .invoke_handler(move |invoke| {
-            let origin = invoke.message.headers().get(tauri::http::header::ORIGIN).and_then(|v| v.to_str().ok());
-            let app = invoke.message.webview().app_handle().clone();
-            if !nav::is_app_ipc_origin(origin, &nav::app_origins(dev_url(&app).as_ref())) {
-                eprintln!("M+Code: refused command {} from origin {origin:?}", invoke.message.command());
+            let label = invoke.message.webview().label().to_string();
+            if !nav::is_allowed_invoke(&label) {
+                eprintln!("M+Code: refused command {} from the {label:?} webview", invoke.message.command());
                 invoke.resolver.reject("This command is only available to the M+Code window.");
                 return true;
             }

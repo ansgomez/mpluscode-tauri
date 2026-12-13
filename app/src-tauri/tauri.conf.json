@@ -27,7 +27,7 @@
         "font-src": "'self' data:",
         "worker-src": "'self' blob:",
         "connect-src": "'self' ipc: http://ipc.localhost mpc: http://mpc.localhost",
-        "frame-src": "mpc: http://mpc.localhost",
+        "frame-src": "'none'",
         "object-src": "'none'",
         "base-uri": "'self'",
         "form-action": "'none'"
@@ -40,7 +40,7 @@
         "font-src": "'self' data:",
         "worker-src": "'self' blob:",
         "connect-src": "'self' ipc: http://ipc.localhost mpc: http://mpc.localhost ws://localhost:5173",
-        "frame-src": "mpc: http://mpc.localhost",
+        "frame-src": "'none'",
         "object-src": "'none'",
         "base-uri": "'self'",
         "form-action": "'none'"

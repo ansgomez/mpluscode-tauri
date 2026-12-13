@@ -432,9 +432,10 @@ button.primary {
   border: 1px solid var(--border);
 }
 
-.html-frame {
+/* Where the deck webview (a native view above the page) is laid over. */
+.deck-slot {
   flex: 1;
-  border: none;
+  display: flex;
   background: #fff;
 }
 
