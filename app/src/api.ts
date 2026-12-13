@@ -26,9 +26,21 @@ export const api = {
   copyContext: () => invoke<void>('copy_context'),
 
   // The deck webview (HTML decks). In call order: a later call never overtakes an earlier one.
-  deckLoad: (url: string | null, slide: number) => inOrder(() => invoke<void>('deck_load', { url, slide })),
+  // Loads and rectangles carry this page's epoch: after a reload the old page's late reports
+  // are dropped by the backend.
+  deckLoad: (url: string | null, slide: number) => inOrder(async () => invoke<void>('deck_load', { epoch: await pageEpoch(), url, slide })),
   deckGoto: (slide: number) => inOrder(() => invoke<void>('deck_goto', { slide })),
-  deckBounds: (rect: DeckRect | null) => inOrder(() => invoke<void>('deck_bounds', { rect })),
+  deckBounds: (rect: DeckRect | null) => inOrder(async () => invoke<void>('deck_bounds', { epoch: await pageEpoch(), rect })),
+}
+
+let epoch: Promise<number> | null = null
+/** This page's epoch, asked once (the backend counts main-page loads). */
+function pageEpoch(): Promise<number> {
+  epoch ??= invoke<number>('deck_epoch').catch((e) => {
+    epoch = null
+    throw e
+  })
+  return epoch
 }
 
 let deckQueue: Promise<unknown> = Promise.resolve()

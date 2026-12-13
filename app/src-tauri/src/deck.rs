@@ -59,17 +59,66 @@ pub fn goto_script(n: u32) -> Option<String> {
     (n >= 1).then(|| format!("location.hash = '#{n}'"))
 }
 
-#[derive(Default)]
-struct Inner {
-    webview: Option<Webview>,
+/// What the deck state drives: the deck webview (`Webview`), or a fake in tests.
+pub trait View: Send + Sync + 'static {
+    fn navigate(&self, url: Url);
+    /// Shows the view at `b`.
+    fn place(&self, b: Bounds);
+    fn hide(&self);
+    fn eval(&self, js: String);
+}
+
+impl View for Webview {
+    fn navigate(&self, url: Url) {
+        let _ = Webview::navigate(self, url);
+    }
+    fn place(&self, b: Bounds) {
+        let _ = self.set_position(LogicalPosition::new(b.x, b.y));
+        let _ = self.set_size(LogicalSize::new(b.width, b.height));
+        let _ = self.show();
+    }
+    fn hide(&self) {
+        let _ = Webview::hide(self);
+    }
+    fn eval(&self, js: String) {
+        let _ = Webview::eval(self, js);
+    }
+}
+
+fn blank() -> Url {
+    "about:blank".parse().expect("about:blank")
+}
+
+struct Inner<V> {
+    webview: Option<V>,
     /// The deck page shown (without fragment); None: `about:blank`.
     url: Option<Url>,
     bounds: Option<Bounds>,
+    /// The main page's load count (`main_page_loading`): reports from an older page are dropped.
+    epoch: u64,
+}
+
+impl<V> Default for Inner<V> {
+    fn default() -> Self {
+        Inner { webview: None, url: None, bounds: None, epoch: 0 }
+    }
 }
 
 /// The deck webview and what it shows.
-#[derive(Default)]
-pub struct Deck(Mutex<Inner>);
+///
+/// Locking: `state` is taken briefly, never across a wait for the main thread (creating the
+/// webview waits for it, and the main thread's page-load hook takes `state`). `creating`
+/// serialises loads that may create the webview; the main thread never takes it.
+pub struct Deck<V: View = Webview> {
+    state: Mutex<Inner<V>>,
+    creating: Mutex<()>,
+}
+
+impl<V: View> Default for Deck<V> {
+    fn default() -> Self {
+        Deck { state: Mutex::new(Inner::default()), creating: Mutex::new(()) }
+    }
+}
 
 fn without_fragment(u: &Url) -> Url {
     let mut u = u.clone();
@@ -77,20 +126,22 @@ fn without_fragment(u: &Url) -> Url {
     u
 }
 
-impl Inner {
+impl<V: View> Inner<V> {
     /// Where the webview shows: its bounds when it has a page and a place, else hidden (None).
     fn shown(&self) -> Option<Bounds> {
         self.url.as_ref().and(self.bounds)
     }
 
     /// The main page (re)started loading (a reload, F5): its deck slot is gone until the UI
-    /// reports it again, so the deck view hides and unloads.
+    /// reports it again, so the deck view hides and unloads; reports from the old page no
+    /// longer count.
     fn main_page_loading(&mut self) {
         if let (Some(w), Some(_)) = (&self.webview, &self.url) {
-            let _ = w.navigate("about:blank".parse().expect("about:blank"));
+            w.navigate(blank());
         }
         self.url = None;
         self.bounds = None;
+        self.epoch += 1;
         self.apply();
     }
 
@@ -98,20 +149,14 @@ impl Inner {
     fn apply(&self) {
         let Some(w) = &self.webview else { return };
         match self.shown() {
-            Some(b) => {
-                let _ = w.set_position(LogicalPosition::new(b.x, b.y));
-                let _ = w.set_size(LogicalSize::new(b.width, b.height));
-                let _ = w.show();
-            }
-            None => {
-                let _ = w.hide();
-            }
+            Some(b) => w.place(b),
+            None => w.hide(),
         }
     }
 
     fn goto(&self, slide: u32) {
         if let (Some(w), Some(_), Some(js)) = (&self.webview, &self.url, goto_script(slide)) {
-            let _ = w.eval(js);
+            w.eval(js);
         }
     }
 }
@@ -124,7 +169,8 @@ fn open_external(app: &AppHandle, url: &Url) {
     }
 }
 
-fn create(app: &AppHandle, url: &Url, bounds: Option<Bounds>) -> Result<Webview, String> {
+/// Creates the deck webview in the main window, showing `url` (waits for the main thread).
+pub fn create(app: &AppHandle, url: &Url, bounds: Option<Bounds>) -> Result<Webview, String> {
     let window = app.get_window(nav::MAIN).ok_or("The main window is gone.")?;
     let (nav_app, popup_app) = (app.clone(), app.clone());
     let builder = WebviewBuilder::new(nav::DECK, WebviewUrl::CustomProtocol(url.clone()))
@@ -147,10 +193,20 @@ fn create(app: &AppHandle, url: &Url, bounds: Option<Bounds>) -> Result<Webview,
         .map_err(|e| format!("Could not create the deck view: {e}"))
 }
 
-impl Deck {
-    /// Shows the deck page `url` (an `mpc` URL) at `slide`; None shows nothing. The same page
-    /// again only moves to `slide`.
-    pub fn load(&self, app: &AppHandle, url: Option<&str>, slide: u32) -> Result<(), String> {
+impl<V: View> Deck<V> {
+    fn st(&self) -> std::sync::MutexGuard<'_, Inner<V>> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The current main page's epoch (the page asks once at startup and sends it along).
+    pub fn epoch(&self) -> u64 {
+        self.st().epoch
+    }
+
+    /// Shows the deck page `url` (an `mpc` HTML page) at `slide`; None shows nothing. The same
+    /// page again only moves to `slide`. `create` makes the webview the first time (it may wait
+    /// for the main thread). A report from an older main page (`epoch`) is dropped.
+    pub fn load(&self, epoch: u64, url: Option<&str>, slide: u32, create: impl FnOnce(&Url, Option<Bounds>) -> Result<V, String>) -> Result<(), String> {
         let url = match url {
             Some(s) => {
                 let u = Url::parse(s).map_err(|e| format!("Bad deck URL: {e}"))?;
@@ -161,49 +217,74 @@ impl Deck {
             }
             None => None,
         };
-        let mut inner = self.0.lock().unwrap();
-        match url {
-            None => {
-                if let Some(w) = &inner.webview {
-                    if inner.url.is_some() {
-                        let _ = w.navigate("about:blank".parse().expect("about:blank"));
-                    }
-                }
-                inner.url = None;
+        // One creation at a time (worker threads only; the main thread never takes this).
+        let _creating = self.creating.lock().unwrap_or_else(|e| e.into_inner());
+        let (u, target, bounds) = {
+            let mut inner = self.st();
+            if inner.epoch != epoch {
+                return Ok(());
             }
-            Some(u) if inner.url.as_ref() == Some(&u) => inner.goto(slide),
-            Some(u) => {
-                let mut target = u.clone();
-                if slide >= 1 {
-                    target.set_fragment(Some(&slide.to_string()));
-                }
-                match &inner.webview {
-                    Some(w) => w.navigate(target).map_err(|e| e.to_string())?,
-                    None => {
-                        let w = create(app, &target, inner.bounds)?;
-                        inner.webview = Some(w);
+            match url {
+                None => {
+                    if let (Some(w), Some(_)) = (&inner.webview, &inner.url) {
+                        w.navigate(blank());
                     }
+                    inner.url = None;
+                    inner.apply();
+                    return Ok(());
                 }
-                inner.url = Some(u);
+                Some(u) if inner.url.as_ref() == Some(&u) => {
+                    inner.goto(slide);
+                    inner.apply();
+                    return Ok(());
+                }
+                Some(u) => {
+                    let mut target = u.clone();
+                    if slide >= 1 {
+                        target.set_fragment(Some(&slide.to_string()));
+                    }
+                    if let Some(w) = &inner.webview {
+                        w.navigate(target);
+                        inner.url = Some(u);
+                        inner.apply();
+                        return Ok(());
+                    }
+                    (u, target, inner.bounds)
+                }
             }
+        };
+        // Created without the state lock: this waits for the main thread, whose page-load hook
+        // takes that lock.
+        let w = create(&target, bounds)?;
+        let mut inner = self.st();
+        if inner.epoch == epoch {
+            inner.url = Some(u);
+        } else {
+            // The main page reloaded meanwhile: the new page has not asked for this deck.
+            w.navigate(blank());
         }
+        inner.webview = Some(w);
         inner.apply();
         Ok(())
     }
 
     /// Moves the shown deck to `slide`.
     pub fn goto(&self, slide: u32) {
-        self.0.lock().unwrap().goto(slide);
+        self.st().goto(slide);
     }
 
     /// The main page (re)started loading: hide and unload until its UI reports again.
     pub fn main_page_loading(&self) {
-        self.0.lock().unwrap().main_page_loading();
+        self.st().main_page_loading();
     }
 
-    /// Places the deck over `rect`; None (or an empty rectangle) hides it.
-    pub fn set_bounds(&self, rect: Option<ViewerRect>) {
-        let mut inner = self.0.lock().unwrap();
+    /// Places the deck over `rect`; None (or an empty rectangle) hides it. A report from an
+    /// older main page (`epoch`) is dropped.
+    pub fn set_bounds(&self, epoch: u64, rect: Option<ViewerRect>) {
+        let mut inner = self.st();
+        if inner.epoch != epoch {
+            return;
+        }
         inner.bounds = rect.as_ref().and_then(webview_bounds);
         inner.apply();
     }
@@ -212,6 +293,8 @@ impl Deck {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
 
     fn r(x: f64, y: f64, width: f64, height: f64) -> ViewerRect {
         ViewerRect { x, y, width, height }
@@ -222,7 +305,7 @@ mod tests {
     #[test]
     fn a_main_page_reload_hides_the_deck_until_reported_again() {
         let b = Bounds { x: 1.0, y: 2.0, width: 3.0, height: 4.0 };
-        let mut i = Inner { url: Some("mpc://localhost/a.html".parse().unwrap()), bounds: Some(b), ..Default::default() };
+        let mut i: Inner<Fake> = Inner { url: Some("mpc://localhost/a.html".parse().unwrap()), bounds: Some(b), ..Default::default() };
         assert_eq!(i.shown(), Some(b));
         i.main_page_loading();
         assert_eq!(i.shown(), None);
@@ -233,6 +316,98 @@ mod tests {
         assert_eq!(i.shown(), None);
         i.url = Some("mpc://localhost/a.html".parse().unwrap());
         assert_eq!(i.shown(), Some(b));
+    }
+
+    /// A fake deck view: records what it is told.
+    #[derive(Clone, Default)]
+    struct Fake(Arc<Mutex<Vec<String>>>);
+    impl Fake {
+        fn log(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+    impl View for Fake {
+        fn navigate(&self, url: Url) {
+            self.0.lock().unwrap().push(format!("navigate {url}"));
+        }
+        fn place(&self, b: Bounds) {
+            self.0.lock().unwrap().push(format!("place {} {} {} {}", b.x, b.y, b.width, b.height));
+        }
+        fn hide(&self) {
+            self.0.lock().unwrap().push("hide".into());
+        }
+        fn eval(&self, js: String) {
+            self.0.lock().unwrap().push(format!("eval {js}"));
+        }
+    }
+
+    const A: &str = "mpc://localhost/l/a/a.html";
+    fn rect() -> Option<ViewerRect> {
+        Some(r(10.0, 20.0, 300.0, 200.0))
+    }
+
+    /// S1a: the main thread's page-load hook must not wait for a load that waits for the main
+    /// thread (creating the webview). Here the "main thread" is held until the hook returns.
+    #[test]
+    fn a_reload_during_deck_creation_does_not_deadlock() {
+        let deck: Arc<Deck<Fake>> = Arc::new(Deck::default());
+        let fake = Fake::default();
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (main_tx, main_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<Result<(), String>>();
+        let (d, f) = (deck.clone(), fake.clone());
+        let e = deck.epoch();
+        std::thread::spawn(move || {
+            let res = d.load(e, Some(A), 2, |_, _| {
+                entered_tx.send(()).unwrap();
+                // Waits for the main thread, which is busy in the page-load hook.
+                main_rx.recv_timeout(Duration::from_secs(5)).map_err(|_| "main thread never came".to_string())?;
+                Ok(f)
+            });
+            done_tx.send(res).unwrap();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // The "main thread": the hook runs, then the main thread gets to the creation.
+        let (hook_tx, hook_rx) = mpsc::channel();
+        let d = deck.clone();
+        std::thread::spawn(move || {
+            d.main_page_loading();
+            hook_tx.send(()).unwrap();
+        });
+        assert!(hook_rx.recv_timeout(Duration::from_secs(2)).is_ok(), "the page-load hook hung on the deck lock");
+        main_tx.send(()).unwrap();
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(5)).expect("the load hung"), Ok(()));
+        // The reload came first: the old page's deck is not shown.
+        assert_eq!(deck.st().shown(), None);
+        assert_eq!(deck.st().url, None);
+        assert!(fake.log().iter().any(|l| l == "navigate about:blank"), "{:?}", fake.log());
+        assert_eq!(fake.log().last().map(String::as_str), Some("hide"), "{:?}", fake.log());
+    }
+
+    /// S1b: a deck load or rectangle report sent by the old page before a reload, arriving
+    /// after it, is dropped; the new page's reports (with the new epoch) count.
+    #[test]
+    fn reports_from_an_older_main_page_are_dropped() {
+        let deck: Deck<Fake> = Deck::default();
+        let fake = Fake::default();
+        let old = deck.epoch();
+        deck.set_bounds(old, rect());
+        deck.load(old, Some(A), 1, |_, _| Ok(fake.clone())).unwrap();
+        assert!(deck.st().shown().is_some());
+        deck.main_page_loading();
+        let new = deck.epoch();
+        assert_ne!(new, old);
+        // Late reports of the old page.
+        deck.set_bounds(old, rect());
+        deck.load(old, Some(A), 3, |_, _| panic!("no second webview")).unwrap();
+        assert_eq!(deck.st().shown(), None, "{:?}", fake.log());
+        assert_eq!(deck.st().bounds, None);
+        assert_eq!(fake.log().last().map(String::as_str), Some("hide"));
+        // The new page's reports.
+        deck.set_bounds(new, rect());
+        deck.load(new, Some(A), 3, |_, _| panic!("no second webview")).unwrap();
+        assert_eq!(deck.st().shown(), Some(Bounds { x: 10.0, y: 20.0, width: 300.0, height: 200.0 }));
+        assert_eq!(fake.log().last().map(String::as_str), Some("place 10 20 300 200"));
     }
 
     #[test]

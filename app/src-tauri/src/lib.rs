@@ -58,12 +58,19 @@ async fn agent_resize(state: AppStateRef<'_>, cols: u16, rows: u16) -> Result<()
     state.resize_agent(cols, rows)
 }
 
-/// Shows the deck page `url` (an `mpc` URL; null: none) at `slide` in the deck webview.
+/// The main page's epoch: it sends it with its deck reports, so late reports from a page that
+/// was reloaded are dropped.
 #[tauri::command]
-async fn deck_load(app: AppHandle, deck: State<'_, Arc<deck::Deck>>, url: Option<String>, slide: u32) -> Result<(), String> {
+async fn deck_epoch(deck: State<'_, Arc<deck::Deck>>) -> Result<u64, String> {
+    Ok(deck.epoch())
+}
+
+/// Shows the deck page `url` (an `mpc` HTML URL; null: none) at `slide` in the deck webview.
+#[tauri::command]
+async fn deck_load(app: AppHandle, deck: State<'_, Arc<deck::Deck>>, epoch: u64, url: Option<String>, slide: u32) -> Result<(), String> {
     let d = deck.inner().clone();
     // Off the async runtime: creating the webview waits for the main thread.
-    tauri::async_runtime::spawn_blocking(move || d.load(&app, url.as_deref(), slide))
+    tauri::async_runtime::spawn_blocking(move || d.load(epoch, url.as_deref(), slide, |u, b| deck::create(&app, u, b)))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -77,8 +84,8 @@ async fn deck_goto(deck: State<'_, Arc<deck::Deck>>, slide: u32) -> Result<(), S
 
 /// Places the deck webview over the viewer area (`rect` in CSS pixels); null hides it.
 #[tauri::command]
-async fn deck_bounds(deck: State<'_, Arc<deck::Deck>>, rect: Option<deck::ViewerRect>) -> Result<(), String> {
-    deck.set_bounds(rect);
+async fn deck_bounds(deck: State<'_, Arc<deck::Deck>>, epoch: u64, rect: Option<deck::ViewerRect>) -> Result<(), String> {
+    deck.set_bounds(epoch, rect);
     Ok(())
 }
 
@@ -103,6 +110,7 @@ pub fn run() {
         commands::rebuild,
         commands::build_log,
         commands::copy_context,
+        deck_epoch,
         deck_load,
         deck_goto,
         deck_bounds,
@@ -120,6 +128,7 @@ pub fn run() {
             let origins = nav::app_origins(dev_url(app).as_ref());
             let header = |h: tauri::http::HeaderName| request.headers().get(h).and_then(|v| v.to_str().ok()).map(str::to_string);
             let (range, origin) = (header(tauri::http::header::RANGE), header(tauri::http::header::ORIGIN));
+            let service_worker = request.headers().contains_key("service-worker");
             let path = request.uri().path().to_string();
             let query = request.uri().query().map(str::to_string);
             let from_deck = ctx.webview_label() == nav::DECK;
@@ -136,7 +145,7 @@ pub fn run() {
                     Some(_) if path == serve::SLIDE_BEACON && !from_deck => status(tauri::http::StatusCode::FORBIDDEN),
                     Some(s) if path == serve::SLIDE_BEACON => serve::slide_beacon(query.as_deref(), |p, n| s.deck_slide(p, n)),
                     Some(s) => {
-                        let req = serve::Req { path: &path, range: range.as_deref(), origin: origin.as_deref() };
+                        let req = serve::Req { path: &path, range: range.as_deref(), origin: origin.as_deref(), service_worker };
                         serve::respond(s.served(), &req, &origins)
                     }
                     None => status(tauri::http::StatusCode::SERVICE_UNAVAILABLE),
@@ -151,7 +160,7 @@ pub fn run() {
             session.install();
             app.manage(state);
             app.manage(session);
-            app.manage(Arc::new(deck::Deck::default()));
+            app.manage(Arc::new(deck::Deck::<tauri::Webview>::default()));
             Ok(())
         })
         // App commands only for the main webview. The label is the one Tauri gave the webview the

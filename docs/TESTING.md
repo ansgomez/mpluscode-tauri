@@ -27,6 +27,7 @@ Run this on a fresh install of a release build. Automated tests cover the logic;
   - with the window on a second screen with another scale factor (Windows and Linux: 100 % and 150 %).
 - [ ] Opening Settings or the Recent menu hides the HTML deck view (the dialog and the menu are fully visible and usable); closing them shows it again at the same place.
 - [ ] Opening a folder without decks, or closing the deck, leaves no deck view behind.
+- [ ] Reloading the main page while an HTML deck is shown (Windows: F5 in the app; elsewhere: right-click, Reload in the main page's devtools) leaves no deck view over the reloaded app; switching to HTML again shows it in the right place. Do it once right after opening the first HTML deck of a run too: the app must not hang.
 - [ ] A PDF project reloads after the PDF is rewritten, and keeps the page.
 
 ## Agent
@@ -61,6 +62,7 @@ Do these on Windows (WebView2), Linux (WebKitGTK) and macOS (WebKit).
   - `invoke('plugin:clipboard-manager|write_text', {text: 'x'})`: refused, and the clipboard is unchanged. The main page cannot either: no webview has a clipboard permission (Copy context writes the clipboard from the backend).
   - `fetch('ipc://localhost/get_settings')` (Windows: `http://ipc.localhost/get_settings`) fails (blocked by the deck's CSP).
 - [ ] The deck cannot send data out: in the deck view's console, `fetch('https://example.com')`, `fetch('/AGENTS.md')` and `new Image().src` with an `http:` URL are blocked (CSP errors in the console); `navigator.sendBeacon('https://example.com', 'x')` returns false or is blocked. `fetch('/__mpc/slide?n=%232')` is allowed (204) and moves the sidebar to slide 2.
+- [ ] No workers in the deck (Windows matters most: WebView2 allows service workers on `http://mpc.localhost`). In the deck console, `navigator.serviceWorker?.register('/some/file.js')` (any `.js` of the course) is rejected (CSP `worker-src 'none'`; the app also answers 403 to service-worker script requests), and `new Worker('/some/file.js')` throws. In the devtools Application tab, no service worker is listed for the deck's origin.
 - [ ] A Marp deck still works in the deck view: its fonts load, images and videos show, and the slide follows the sidebar and moves it back.
 - [ ] Deck links stay out of the app: add `<a href="https://example.com">a</a>`, `<a href="https://example.com" target="_blank">b</a>` and `<a href="file:///etc/hosts">c</a>` to a test deck, rebuild, click each. `a` and `b` open in the system browser and the deck stays; `c` does nothing. In the deck console, `location = 'tauri://localhost/'` (Windows: `'http://tauri.localhost/'`) is blocked and the deck stays.
 - [ ] The hook port refuses requests without the token: while the agent runs, read the port from `MPLUSCODE_HOOK_ADDR` in the agent's environment, then send `printf 'wrong\n{"event":"Stop","payload":{}}\n' | nc 127.0.0.1 <port>`. The connection closes without a reply and no turn ends in the app.

@@ -143,6 +143,7 @@ pub fn inject(html: &[u8]) -> Vec<u8> {
 pub const MAX_CHUNK: u64 = 8 << 20;
 
 /// What a request asks for.
+#[derive(Default)]
 pub struct Req<'a> {
     /// The URL path (percent-encoded).
     pub path: &'a str,
@@ -150,6 +151,8 @@ pub struct Req<'a> {
     pub range: Option<&'a str>,
     /// The `Origin` header.
     pub origin: Option<&'a str>,
+    /// The request has a `Service-Worker` header (a service worker's script).
+    pub service_worker: bool,
 }
 
 /// A `Range` header against a file of known length.
@@ -202,7 +205,8 @@ pub fn is_app_origin(origin: &str, app_origins: &[tauri::Url]) -> bool {
 }
 
 /// The Content-Security-Policy of deck HTML documents. The deck may run its inline scripts and
-/// styles (Marp) and load local fonts, images and media; it may not fetch (except its slide
+/// styles (Marp) and load local fonts, images and media; it may not start workers (a service
+/// worker could serve deck pages without this policy), fetch (except its slide
 /// beacon, `SLIDE_BEACON`, in both forms of the `mpc` origin), post forms or embed frames, so it
 /// cannot send course files anywhere. Remote images stay allowed (decks embed them; a deck could
 /// encode data in an image URL: accepted risk). The scheme is named rather than `'self'`, as
@@ -213,7 +217,7 @@ style-src 'unsafe-inline' mpc: http://mpc.localhost data: blob:; \
 font-src mpc: http://mpc.localhost data: blob:; \
 img-src mpc: http://mpc.localhost data: blob: https:; \
 media-src mpc: http://mpc.localhost data: blob:; \
-connect-src mpc://localhost/__mpc/slide http://mpc.localhost/__mpc/slide; form-action 'none'; frame-src 'none'";
+connect-src mpc://localhost/__mpc/slide http://mpc.localhost/__mpc/slide; form-action 'none'; frame-src 'none'; worker-src 'none'";
 
 /// The Content-Security-Policy of every other `mpc` response (files, errors, the beacon). A CSP
 /// on a subresource is ignored, so images, fonts, media and the app's PDF fetches are not
@@ -302,6 +306,10 @@ pub fn respond_with(served: &Served, req: &Req, app_origins: &[tauri::Url], max_
         b.status(status).header(header::CONTENT_TYPE, "text/plain").body(Vec::new())
     };
     let response = (|| {
+        // A service worker's script: never (one could answer deck pages without the deck CSP).
+        if req.service_worker {
+            return fail(builder, StatusCode::FORBIDDEN);
+        }
         let f = match served.resolve(req.path) {
             Ok(f) => f,
             Err(status) => return fail(builder, status),
@@ -469,7 +477,7 @@ mod tests {
         let s = Served::default();
         s.set(Some(&root));
         let o = origins();
-        let get = |p: &str| respond(&s, &Req { path: p, range: None, origin: None }, &o);
+        let get = |p: &str| respond(&s, &Req { path: p, range: None, origin: None, ..Default::default() }, &o);
         let r = get("/d.html");
         assert_eq!(r.status(), StatusCode::OK);
         assert_eq!(r.headers()[header::CONTENT_TYPE], "text/html; charset=utf-8");
@@ -497,7 +505,7 @@ mod tests {
         s.set(Some(d.path()));
         let o = origins();
         let acao = |origin: Option<&str>| {
-            let r = respond(&s, &Req { path: "/d.pdf", range: None, origin }, &o);
+            let r = respond(&s, &Req { path: "/d.pdf", range: None, origin, ..Default::default() }, &o);
             r.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).map(|v| v.to_str().unwrap().to_string())
         };
         assert_eq!(acao(Some("http://localhost:5173")).as_deref(), Some("http://localhost:5173"));
@@ -522,7 +530,7 @@ mod tests {
         s.set(Some(d.path()));
         let o = origins();
         let acao = |path: &str, origin: Option<&str>| {
-            let r = respond(&s, &Req { path, range: None, origin }, &o);
+            let r = respond(&s, &Req { path, range: None, origin, ..Default::default() }, &o);
             r.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).map(|v| v.to_str().unwrap().to_string())
         };
         for f in ["/f.woff2", "/s.css", "/m.js", "/i.png", "/v.mp4", "/d.html", "/d.pdf", "/AGENTS.md"] {
@@ -544,7 +552,7 @@ mod tests {
         let s = Served::default();
         s.set(Some(d.path()));
         let o = origins();
-        let get = |p: &str| respond(&s, &Req { path: p, range: None, origin: None }, &o);
+        let get = |p: &str| respond(&s, &Req { path: p, range: None, origin: None, ..Default::default() }, &o);
         let r = get("/d.html");
         let csp = r.headers().get(header::CONTENT_SECURITY_POLICY).expect("no CSP on deck HTML").to_str().unwrap().to_string();
         let dirs: std::collections::BTreeMap<&str, Vec<&str>> = csp
@@ -567,6 +575,8 @@ mod tests {
         has("connect-src", &["mpc://localhost/__mpc/slide", "http://mpc.localhost/__mpc/slide"]);
         has("form-action", &["'none'"]);
         has("frame-src", &["'none'"]);
+        // No workers: a service worker could answer deck pages itself, without this policy.
+        has("worker-src", &["'none'"]);
         has("script-src", &["'unsafe-inline'", "mpc:", "http://mpc.localhost"]);
         has("style-src", &["'unsafe-inline'", "mpc:", "http://mpc.localhost", "data:", "blob:"]);
         has("font-src", &["mpc:", "http://mpc.localhost", "data:", "blob:"]);
@@ -590,7 +600,7 @@ mod tests {
         s.set(Some(d.path()));
         let o = origins();
         let csp_of = |r: &Response<Vec<u8>>| r.headers().get(header::CONTENT_SECURITY_POLICY).map(|v| v.to_str().unwrap().to_string());
-        let get = |p: &str| respond(&s, &Req { path: p, range: None, origin: None }, &o);
+        let get = |p: &str| respond(&s, &Req { path: p, range: None, origin: None, ..Default::default() }, &o);
         let mut all: Vec<(String, Response<Vec<u8>>)> = ["/evil.svg", "/x.xhtml", "/x.xml", "/d.pdf", "/f.woff2", "/v.mp4", "/AGENTS.md", "/missing.svg", "/../x"]
             .iter()
             .map(|p| (p.to_string(), get(p)))
@@ -650,6 +660,27 @@ mod tests {
         assert_eq!(got.len(), 1, "no report for garbage");
     }
 
+    /// N2: a service worker (WebView2 allows them on `http://mpc.localhost`) could serve deck
+    /// pages without the deck CSP and persist across restarts and courses. Its script request
+    /// (`Service-Worker: script`) is refused, whatever the file.
+    #[test]
+    fn service_worker_scripts_are_refused() {
+        let d = tempfile::tempdir().unwrap();
+        put(&d.path().join("sw.js"), "self.onfetch = () => {}");
+        put(&d.path().join("d.html"), "<body></body>");
+        let s = Served::default();
+        s.set(Some(d.path()));
+        let o = origins();
+        let get = |path: &str, service_worker: bool| respond(&s, &Req { path, service_worker, ..Default::default() }, &o);
+        for p in ["/sw.js", "/d.html", "/missing.js", "/../x.js"] {
+            let r = get(p, true);
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{p}");
+            assert!(r.body().is_empty(), "{p}");
+            assert!(r.headers().contains_key(header::CONTENT_SECURITY_POLICY), "{p}");
+        }
+        assert_eq!(get("/sw.js", false).status(), StatusCode::OK);
+    }
+
     #[test]
     fn range_parsing() {
         use ByteRange::*;
@@ -681,7 +712,7 @@ mod tests {
         let s = Served::default();
         s.set(Some(d.path()));
         let o = origins();
-        let get = |p: &str, range: Option<&str>| respond_with(&s, &Req { path: p, range, origin: None }, &o, 10);
+        let get = |p: &str, range: Option<&str>| respond_with(&s, &Req { path: p, range, origin: None, ..Default::default() }, &o, 10);
         let r = get("/v.mp4", Some("bytes=20-24"));
         assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(r.headers()[header::CONTENT_RANGE], "bytes 20-24/100");
