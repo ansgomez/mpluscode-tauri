@@ -2,6 +2,7 @@ pub mod agent;
 pub mod builds;
 pub mod commands;
 pub mod hook_server;
+pub mod nav;
 pub mod pty;
 pub mod serve;
 pub mod session;
@@ -27,6 +28,15 @@ impl AgentSink for TauriSink {
 }
 
 type AppStateRef<'a> = State<'a, Arc<AppState>>;
+
+/// The dev server's URL (debug builds only: `tauri dev`).
+fn dev_url<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<tauri::Url> {
+    if cfg!(debug_assertions) {
+        app.config().build.dev_url.clone()
+    } else {
+        None
+    }
+}
 
 #[tauri::command]
 async fn agent_start(app: AppHandle, state: AppStateRef<'_>, cols: u16, rows: u16, fresh: bool) -> Result<(), String> {
@@ -57,13 +67,22 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_opener::init())
+        .plugin(nav::guard())
         // The viewer's files: only the open course's (see `serve`).
         .register_asynchronous_uri_scheme_protocol(serve::SCHEME, |ctx, request, responder| {
-            let session = ctx.app_handle().try_state::<Arc<Session>>().map(|s| s.inner().clone());
+            let app = ctx.app_handle();
+            let session = app.try_state::<Arc<Session>>().map(|s| s.inner().clone());
+            let origins = nav::app_origins(dev_url(app).as_ref());
+            let header = |h: tauri::http::HeaderName| request.headers().get(h).and_then(|v| v.to_str().ok()).map(str::to_string);
+            let (range, origin) = (header(tauri::http::header::RANGE), header(tauri::http::header::ORIGIN));
             let path = request.uri().path().to_string();
             std::thread::spawn(move || {
                 let response = match session {
-                    Some(s) => serve::respond(s.served(), &path),
+                    Some(s) => {
+                        let req = serve::Req { path: &path, range: range.as_deref(), origin: origin.as_deref() };
+                        serve::respond(s.served(), &req, &origins)
+                    }
                     None => tauri::http::Response::builder()
                         .status(tauri::http::StatusCode::SERVICE_UNAVAILABLE)
                         .body(Vec::new())

@@ -14,12 +14,14 @@ pub const SCHEME: &str = "mpc";
 pub const SLIDE_SCRIPT: &str = r##"<script>(function(){function post(){try{parent.postMessage({type:"mpc-slide",hash:location.hash},"*")}catch(e){}}addEventListener("load",post);addEventListener("hashchange",post);["replaceState","pushState"].forEach(function(n){var o=history[n];history[n]=function(){var r=o.apply(this,arguments);post();return r}});addEventListener("message",function(e){if(e.source!==parent)return;var d=e.data;if(d&&d.type==="mpc-goto"&&typeof d.n==="number"&&d.n>=1){location.hash="#"+Math.floor(d.n)}})})();</script>"##;
 
 /// The folder the viewer may read: the course root, except when that is the user's home or a
-/// filesystem root (a dotfiles repo or a stray `AGENTS.md`): then only the opened folder.
+/// filesystem root, or holds the home folder (a dotfiles repo or a stray `AGENTS.md`): then only
+/// the opened folder.
 pub fn serve_root(course_root: &Path, opened: &Path, home: Option<&Path>) -> PathBuf {
     let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let root = canon(course_root);
-    let is_home = home.is_some_and(|h| canon(h) == root);
-    if is_home || root.parent().is_none() {
+    // The home folder or one of its ancestors (`/Users`, `C:\Users`, a filesystem root).
+    let holds_home = home.is_some_and(|h| canon(h).starts_with(&root));
+    if holds_home || root.parent().is_none() {
         opened.to_path_buf()
     } else {
         course_root.to_path_buf()
@@ -111,6 +113,14 @@ pub fn content_type(p: &Path) -> &'static str {
         "svg" => "image/svg+xml",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "ogv" => "video/ogg",
+        "ogg" | "oga" => "audio/ogg",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
         _ => "application/octet-stream",
     }
 }
@@ -126,24 +136,134 @@ pub fn inject(html: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The response for a request path.
-pub fn respond(served: &Served, url_path: &str) -> Response<Vec<u8>> {
-    let file = served.resolve(url_path).and_then(|f| {
-        let bytes = std::fs::read(&f).map_err(|_| StatusCode::NOT_FOUND)?;
-        Ok((f, bytes))
-    });
-    let builder = Response::builder()
-        .header(header::CACHE_CONTROL, "no-store")
-        // Only this app's webview can reach the scheme; the app page fetches the PDFs.
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
-    let response = match file {
-        Ok((f, bytes)) => {
-            let ty = content_type(&f);
-            let body = if ty.starts_with("text/html") { inject(&bytes) } else { bytes };
-            builder.status(StatusCode::OK).header(header::CONTENT_TYPE, ty).body(body)
+/// Largest body of one range response (a media request without a range gets its first part).
+pub const MAX_CHUNK: u64 = 8 << 20;
+
+/// What a request asks for.
+pub struct Req<'a> {
+    /// The URL path (percent-encoded).
+    pub path: &'a str,
+    /// The `Range` header.
+    pub range: Option<&'a str>,
+    /// The `Origin` header.
+    pub origin: Option<&'a str>,
+}
+
+/// A `Range` header against a file of known length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ByteRange {
+    /// No (usable) range: the whole file. Multiple ranges and bad syntax land here too.
+    Full,
+    /// Bytes `start..=end`, inside the file.
+    Part(u64, u64),
+    /// 416.
+    Unsatisfiable,
+}
+
+/// Parses a single `bytes=a-b` / `bytes=a-` / `bytes=-n` range.
+pub fn parse_range(header: Option<&str>, len: u64) -> ByteRange {
+    let Some(h) = header else { return ByteRange::Full };
+    let Some((unit, spec)) = h.split_once('=') else { return ByteRange::Full };
+    if unit.trim() != "bytes" || spec.contains(',') {
+        return ByteRange::Full;
+    }
+    let Some((a, b)) = spec.split_once('-') else { return ByteRange::Full };
+    let (a, b) = (a.trim(), b.trim());
+    let num = |x: &str| x.parse::<u64>().ok();
+    match (a.is_empty(), b.is_empty()) {
+        // Suffix: the last n bytes.
+        (true, false) => match num(b) {
+            Some(0) => ByteRange::Unsatisfiable,
+            Some(_) if len == 0 => ByteRange::Unsatisfiable,
+            Some(n) => ByteRange::Part(len.saturating_sub(n), len - 1),
+            None => ByteRange::Full,
+        },
+        (false, _) => {
+            let Some(start) = num(a) else { return ByteRange::Full };
+            let end = if b.is_empty() { None } else { match num(b) { Some(e) => Some(e), None => return ByteRange::Full } };
+            if end.is_some_and(|e| e < start) {
+                return ByteRange::Full;
+            }
+            if start >= len {
+                return ByteRange::Unsatisfiable;
+            }
+            ByteRange::Part(start, end.map_or(len - 1, |e| e.min(len - 1)))
         }
-        Err(status) => builder.status(status).header(header::CONTENT_TYPE, "text/plain").body(Vec::new()),
-    };
+        (true, true) => ByteRange::Full,
+    }
+}
+
+/// `origin` is one of the app's own origins.
+pub fn is_app_origin(origin: &str, app_origins: &[tauri::Url]) -> bool {
+    tauri::Url::parse(origin).is_ok_and(|o| app_origins.iter().any(|a| crate::nav::same_origin(a, &o)))
+}
+
+/// The response for a request (parts of at most `MAX_CHUNK` bytes).
+pub fn respond(served: &Served, req: &Req, app_origins: &[tauri::Url]) -> Response<Vec<u8>> {
+    respond_with(served, req, app_origins, MAX_CHUNK)
+}
+
+fn is_media(ty: &str) -> bool {
+    ty.starts_with("video/") || ty.starts_with("audio/")
+}
+
+/// Reads `start..=end` of `f` (only that slice).
+fn read_part(f: &Path, start: u64, end: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(f)?;
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = vec![0; (end - start + 1) as usize];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+/// `respond` with a chosen part size (tests).
+pub fn respond_with(served: &Served, req: &Req, app_origins: &[tauri::Url], max_chunk: u64) -> Response<Vec<u8>> {
+    let mut builder = Response::builder()
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::ACCEPT_RANGES, "bytes");
+    // The deck itself is same-origin; only the app page (PDF fetches) needs CORS.
+    if let Some(o) = req.origin.filter(|o| is_app_origin(o, app_origins)) {
+        builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, o).header(header::VARY, "Origin");
+    }
+    let fail = |b: tauri::http::response::Builder, status: StatusCode| b.status(status).header(header::CONTENT_TYPE, "text/plain").body(Vec::new());
+    let response = (|| {
+        let f = match served.resolve(req.path) {
+            Ok(f) => f,
+            Err(status) => return fail(builder, status),
+        };
+        let ty = content_type(&f);
+        let builder = builder.header(header::CONTENT_TYPE, ty);
+        let Ok(len) = std::fs::metadata(&f).map(|m| m.len()) else { return fail(builder, StatusCode::NOT_FOUND) };
+        let html = ty.starts_with("text/html");
+        let range = if html { ByteRange::Full } else { parse_range(req.range, len) };
+        // Media without a range gets its first part: never a whole video in memory.
+        let range = match range {
+            ByteRange::Full if is_media(ty) && len > max_chunk => ByteRange::Part(0, len - 1),
+            r => r,
+        };
+        match range {
+            ByteRange::Unsatisfiable => builder
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{len}"))
+                .body(Vec::new()),
+            ByteRange::Part(start, end) => {
+                let end = end.min(start + max_chunk.max(1) - 1);
+                match read_part(&f, start, end) {
+                    Ok(body) => builder
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}"))
+                        .body(body),
+                    Err(_) => fail(builder, StatusCode::NOT_FOUND),
+                }
+            }
+            ByteRange::Full => match std::fs::read(&f) {
+                Ok(bytes) => builder.status(StatusCode::OK).body(if html { inject(&bytes) } else { bytes }),
+                Err(_) => fail(builder, StatusCode::NOT_FOUND),
+            },
+        }
+    })();
     response.unwrap_or_else(|_| Response::new(Vec::new()))
 }
 
@@ -170,6 +290,8 @@ mod tests {
         // The same through another spelling of the home path.
         assert_eq!(serve_root(&home.join("course/.."), &opened, Some(&home)), opened);
         // A filesystem root.
+        // An ancestor of the home folder (`/Users`, `C:\Users`).
+        assert_eq!(serve_root(d.path(), &opened, Some(&home)), opened);
         let fs_root = opened.ancestors().last().unwrap().to_path_buf();
         assert_eq!(serve_root(&fs_root, &opened, None), opened);
         assert_eq!(serve_root(&course, &opened, None), course);
@@ -260,16 +382,103 @@ mod tests {
         put(&root.join("d.pdf"), "%PDF");
         let s = Served::default();
         s.set(Some(&root));
-        let r = respond(&s, "/d.html");
+        let o = origins();
+        let get = |p: &str| respond(&s, &Req { path: p, range: None, origin: None }, &o);
+        let r = get("/d.html");
         assert_eq!(r.status(), StatusCode::OK);
         assert_eq!(r.headers()[header::CONTENT_TYPE], "text/html; charset=utf-8");
         assert_eq!(r.headers()[header::CACHE_CONTROL], "no-store");
         assert!(String::from_utf8_lossy(r.body()).contains("mpc-slide"));
-        let r = respond(&s, "/d.pdf");
+        let r = get("/d.pdf");
         assert_eq!(r.headers()[header::CONTENT_TYPE], "application/pdf");
         assert_eq!(r.body(), b"%PDF");
-        assert_eq!(respond(&s, "/../x").status(), StatusCode::FORBIDDEN);
-        assert_eq!(respond(&s, "/nope.pdf").status(), StatusCode::NOT_FOUND);
+        assert_eq!(r.headers()[header::ACCEPT_RANGES], "bytes");
+        assert_eq!(r.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(get("/../x").status(), StatusCode::FORBIDDEN);
+        assert_eq!(get("/nope.pdf").status(), StatusCode::NOT_FOUND);
+    }
+
+    fn origins() -> Vec<tauri::Url> {
+        vec!["tauri://localhost".parse().unwrap(), "http://localhost:5173".parse().unwrap()]
+    }
+
+    #[test]
+    fn cors_echoes_only_the_app_origin() {
+        let d = tempfile::tempdir().unwrap();
+        put(&d.path().join("d.pdf"), "%PDF");
+        let s = Served::default();
+        s.set(Some(d.path()));
+        let o = origins();
+        let acao = |origin: Option<&str>| {
+            let r = respond(&s, &Req { path: "/d.pdf", range: None, origin }, &o);
+            r.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).map(|v| v.to_str().unwrap().to_string())
+        };
+        assert_eq!(acao(Some("http://localhost:5173")).as_deref(), Some("http://localhost:5173"));
+        assert_eq!(acao(Some("tauri://localhost")).as_deref(), Some("tauri://localhost"));
+        assert_eq!(acao(Some("https://evil.example")), None);
+        assert_eq!(acao(Some("mpc://localhost")), None);
+        assert_eq!(acao(Some("null")), None);
+        assert_eq!(acao(None), None);
+        assert!(is_app_origin("http://tauri.localhost", &["http://tauri.localhost".parse().unwrap()]));
+        assert!(!is_app_origin("http://localhost:5174", &o));
+    }
+
+    #[test]
+    fn range_parsing() {
+        use ByteRange::*;
+        assert_eq!(parse_range(None, 1000), Full);
+        assert_eq!(parse_range(Some("bytes=0-99"), 1000), Part(0, 99));
+        assert_eq!(parse_range(Some("bytes=900-"), 1000), Part(900, 999));
+        assert_eq!(parse_range(Some("bytes=-100"), 1000), Part(900, 999));
+        assert_eq!(parse_range(Some("bytes=-5000"), 1000), Part(0, 999));
+        assert_eq!(parse_range(Some("bytes=0-5000"), 1000), Part(0, 999));
+        assert_eq!(parse_range(Some(" bytes = 10 - 19 "), 1000), Part(10, 19));
+        assert_eq!(parse_range(Some("bytes=1000-"), 1000), Unsatisfiable);
+        assert_eq!(parse_range(Some("bytes=2000-3000"), 1000), Unsatisfiable);
+        assert_eq!(parse_range(Some("bytes=-0"), 1000), Unsatisfiable);
+        assert_eq!(parse_range(Some("bytes=0-"), 0), Unsatisfiable);
+        // Ignored (whole file): bad syntax, reversed, several ranges, other units.
+        assert_eq!(parse_range(Some("bytes=5-2"), 1000), Full);
+        assert_eq!(parse_range(Some("bytes=0-1,5-6"), 1000), Full);
+        assert_eq!(parse_range(Some("items=0-1"), 1000), Full);
+        assert_eq!(parse_range(Some("bytes=x-1"), 1000), Full);
+        assert_eq!(parse_range(Some("bytes=-"), 1000), Full);
+    }
+
+    #[test]
+    fn range_responses_slice_the_file() {
+        let d = tempfile::tempdir().unwrap();
+        let body: Vec<u8> = (0..100u8).collect();
+        fs::write(d.path().join("v.mp4"), &body).unwrap();
+        put(&d.path().join("d.html"), "<body></body>");
+        let s = Served::default();
+        s.set(Some(d.path()));
+        let o = origins();
+        let get = |p: &str, range: Option<&str>| respond_with(&s, &Req { path: p, range, origin: None }, &o, 10);
+        let r = get("/v.mp4", Some("bytes=20-24"));
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(r.headers()[header::CONTENT_RANGE], "bytes 20-24/100");
+        assert_eq!(r.headers()[header::CONTENT_TYPE], "video/mp4");
+        assert_eq!(r.headers()[header::ACCEPT_RANGES], "bytes");
+        assert_eq!(r.body(), &body[20..25]);
+        // An open range is cut at the part size.
+        let r = get("/v.mp4", Some("bytes=50-"));
+        assert_eq!(r.headers()[header::CONTENT_RANGE], "bytes 50-59/100");
+        assert_eq!(r.body(), &body[50..60]);
+        // Media without a range: the first part, not the whole file.
+        let r = get("/v.mp4", None);
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(r.headers()[header::CONTENT_RANGE], "bytes 0-9/100");
+        assert_eq!(r.body(), &body[..10]);
+        // Unsatisfiable.
+        let r = get("/v.mp4", Some("bytes=100-"));
+        assert_eq!(r.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(r.headers()[header::CONTENT_RANGE], "bytes */100");
+        assert!(r.body().is_empty());
+        // HTML is always whole (the injected script changes its length).
+        let r = get("/d.html", Some("bytes=0-3"));
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(String::from_utf8_lossy(r.body()).contains("mpc-slide"));
     }
 
     #[test]
@@ -291,6 +500,15 @@ mod tests {
         assert_eq!(t("a.svg"), "image/svg+xml");
         assert_eq!(t("a.gif"), "image/gif");
         assert_eq!(t("a.webp"), "image/webp");
+        assert_eq!(t("a.mp4"), "video/mp4");
+        assert_eq!(t("a.M4V"), "video/mp4");
+        assert_eq!(t("a.webm"), "video/webm");
+        assert_eq!(t("a.mov"), "video/quicktime");
+        assert_eq!(t("a.ogv"), "video/ogg");
+        assert_eq!(t("a.ogg"), "audio/ogg");
+        assert_eq!(t("a.mp3"), "audio/mpeg");
+        assert_eq!(t("a.wav"), "audio/wav");
+        assert_eq!(t("a.m4a"), "audio/mp4");
         assert_eq!(t("a.bin"), "application/octet-stream");
         assert_eq!(t("noext"), "application/octet-stream");
     }

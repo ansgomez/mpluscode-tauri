@@ -50,5 +50,7 @@ export function HtmlView({ url, version, slide, slideCount, onSlide }: Props) {
   }, [])
 
   if (url === null) return <div className="placeholder">The HTML file is outside the course folder.</div>
-  return <iframe className="html-frame" ref={frame} title="HTML deck" />
+  // Deck HTML (shared repos, agent edits) runs scripts but may never navigate the app window
+  // (where it would get the app's IPC) or open windows: no allow-top-navigation, no popups.
+  return <iframe className="html-frame" ref={frame} title="HTML deck" sandbox="allow-scripts allow-same-origin" />
 }
