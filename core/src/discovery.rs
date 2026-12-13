@@ -122,13 +122,31 @@ fn scan(dir: &Path, depth: usize, found: &mut Vec<Deck>) {
     }
 }
 
-fn make_deck(dir: &Path, name: String) -> Deck {
+/// `markdown`: the deck's file as named on disk (`.md` or `.MD`: Linux and WSL are
+/// case-sensitive).
+fn make_deck(dir: &Path, name: String, markdown: PathBuf) -> Deck {
     let group = dir
         .parent()
         .and_then(|p| p.file_name())
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    Deck { markdown: Some(dir.join(format!("{name}.md"))), name, folder: dir.to_path_buf(), group, pdf_file: None }
+    Deck { markdown: Some(markdown), name, folder: dir.to_path_buf(), group, pdf_file: None }
+}
+
+/// `<name>.md` in `dir` as named on disk: the exact name first, else one whose extension
+/// differs in case only (`name.MD`).
+fn md_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    let exact = dir.join(format!("{name}.md"));
+    let mut found = fs::read_dir(dir).ok()?.flatten().filter_map(|e| {
+        let n = e.file_name().into_string().ok()?;
+        let (stem, ext) = n.rsplit_once('.')?;
+        (stem == name && ext.eq_ignore_ascii_case("md") && e.path().is_file()).then(|| e.path())
+    });
+    let first = found.next()?;
+    if first == exact {
+        return Some(first);
+    }
+    Some(found.find(|p| *p == exact).unwrap_or(first))
 }
 
 /// A deck in `dir`: by Makefile `DECK := name` (+ name.md), else a single `*.md` with `marp: true`.
@@ -136,7 +154,7 @@ fn deck_in(dir: &Path) -> Option<Deck> {
     if let Ok(text) = fs::read_to_string(dir.join("Makefile")) {
         for line in text.lines() {
             if let Some(name) = deck_name(line) {
-                return dir.join(format!("{name}.md")).is_file().then(|| make_deck(dir, name));
+                return md_file(dir, &name).map(|md| make_deck(dir, name, md));
             }
         }
     }
@@ -157,7 +175,7 @@ fn marp_deck_in(dir: &Path) -> Option<Deck> {
         return None;
     }
     let stem = path.file_stem()?.to_string_lossy().into_owned();
-    Some(make_deck(dir, stem))
+    Some(make_deck(dir, stem, path))
 }
 
 fn has_marp_front_matter(text: &str) -> bool {
@@ -304,6 +322,21 @@ mod tests {
         assert_eq!(d.group, "g");
         assert_eq!(d.markdown.as_ref().unwrap(), &t.path().join("g/intro/slides.md"));
         assert_eq!(d.pdf(), t.path().join("g/intro/slides.pdf"));
+    }
+
+    /// Linux and WSL are case-sensitive: the deck points at the file as it is named on disk.
+    #[test]
+    fn uppercase_md_extension_uses_the_real_file_name() {
+        let t = tempfile::tempdir().unwrap();
+        write(&t.path().join("g/intro/Slides.MD"), "---\nmarp: true\n---\n# hi\n");
+        let dir = t.path().join("g/made");
+        write(&dir.join("Makefile"), "DECK := w2\n");
+        write(&dir.join("w2.MD"), "# hi\n");
+        let c = open(t.path());
+        assert_eq!(names(&c), ["Slides", "w2"]);
+        let file = |i: usize| c.decks[i].markdown.as_ref().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(file(0), "Slides.MD");
+        assert_eq!(file(1), "w2.MD");
     }
 
     #[test]

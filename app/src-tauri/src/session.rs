@@ -7,7 +7,7 @@ use crate::builds::{BuildJob, BuildQueue, BuildRunner, BuildState, ProcessRunner
 use crate::state::{AgentObserver, AppState};
 use crate::watch::{relative, Debouncer, Hit, PathsFn, Watcher, WatchMap, POLL_INTERVAL};
 use mpluscode_core::{
-    build_command, changed_files, context_line, course_root, first_changed_slide, is_wsl_unc, open_course,
+    build_command, changed_files, context_line, course_root, effective_distro, first_changed_slide, is_wsl_unc, open_course,
     parse_slides, pdf_projects, scan_tree, stale_kinds, style_guide, to_wsl, wrap_command, BuildKind, Course,
     CourseKind, CourseSettings, Env, HookEvent, Platform, SettingsStore, TreeState, TurnContext,
 };
@@ -518,7 +518,8 @@ impl Session {
             st.deck = None;
             st.slide = None;
             st.has_make = Arc::new(OnceLock::new());
-            (st.watching(), st.has_make.clone(), st.settings.wsl_distro.clone())
+            let distro = st.course.as_ref().and_then(|c| effective_distro(st.settings.wsl_distro.as_deref(), &c.root));
+            (st.watching(), st.has_make.clone(), distro)
         };
         let (watching, make, distro) = watching;
         // Probe `make` now (on Windows it starts WSL): never on a hook's reply path.
@@ -631,7 +632,8 @@ impl Session {
         };
         let deck = course.decks.get(deck_index).filter(|d| !d.is_pdf_only())?;
         // Waits for the probe started at course open if it still runs.
-        let has_make = *cached.get_or_init(|| (self.cfg.make_probe)(self.cfg.platform, settings.wsl_distro.as_deref()));
+        let distro = effective_distro(settings.wsl_distro.as_deref(), &course.root);
+        let has_make = *cached.get_or_init(|| (self.cfg.make_probe)(self.cfg.platform, distro.as_deref()));
         let env = Env {
             has_heavy: course.root.join("toolkit/tools/heavy.sh").is_file(),
             has_makefile: deck.folder.join("Makefile").is_file(),

@@ -67,7 +67,7 @@ pub fn agent_command_on(
 }
 
 /// Program and arguments for the pty: `$SHELL -lc <cmd>` on Unix (cwd is set on the pty),
-/// `wsl.exe [-d distro] --cd <linux root> -- bash -lc <cmd>` on Windows.
+/// `wsl.exe [-d distro] --cd <linux root> -e bash -lc <cmd>` on Windows.
 pub fn launch_program(platform: Platform, command: &str, root: &Path, distro: Option<&str>, shell: Option<&str>) -> (String, Vec<String>) {
     match platform {
         Platform::Unix => {
@@ -332,7 +332,13 @@ mod tests {
         assert_eq!(p, "/bin/sh");
         let (p, a) = launch_program(Platform::Windows, "claude x", Path::new(r"C:\Kurs 1"), Some("Ubuntu"), None);
         assert_eq!(p, "wsl.exe");
-        assert_eq!(a, vec!["-d", "Ubuntu", "--cd", "/mnt/c/Kurs 1", "--", "bash", "-lc", "claude x"]);
+        assert_eq!(a, vec!["-d", "Ubuntu", "--cd", "/mnt/c/Kurs 1", "-e", "bash", "-lc", "claude x"]);
+    }
+
+    #[test]
+    fn launch_windows_in_the_distro_of_a_wsl_folder() {
+        let (_, a) = launch_program(Platform::Windows, "claude", Path::new(r"\\wsl$\Debian\home\u\k"), None, None);
+        assert_eq!(a, vec!["-d", "Debian", "--cd", "/home/u/k", "-e", "bash", "-lc", "claude"]);
     }
 
     #[test]

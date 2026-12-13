@@ -2,7 +2,7 @@
 
 use crate::settings::CourseSettings;
 use crate::shell::sh_quote;
-use crate::wsl::to_wsl;
+use crate::wsl::{effective_distro, to_wsl};
 use crate::staleness::BuildKind;
 use crate::Deck;
 use std::path::Path;
@@ -63,11 +63,14 @@ pub fn wrap_command(cmd: &str, cwd: &Path, platform: Platform, distro: Option<&s
         Platform::Unix => ("sh".into(), vec!["-lc".into(), format!("cd {} && {cmd}", sh_quote(&cwd.to_string_lossy()))]),
         Platform::Windows => {
             let mut a = Vec::new();
-            if let Some(d) = distro.filter(|d| !d.is_empty()) {
-                a.extend(["-d".to_string(), d.to_string()]);
+            // No distro set: a `\\wsl.localhost\<distro>\…` folder runs in its own distro.
+            if let Some(d) = effective_distro(distro, cwd) {
+                a.extend(["-d".to_string(), d]);
             }
             let dir = to_wsl(cwd).unwrap_or_else(|| cwd.to_string_lossy().into_owned());
-            a.extend(["--cd".into(), dir, "--".into(), "bash".into(), "-lc".into(), cmd.to_string()]);
+            // `-e` runs bash directly; `--` would hand the rest to the distro's default shell,
+            // which expands `$`, `$()`, backticks and `\` before bash sees the quoting.
+            a.extend(["--cd".into(), dir, "-e".into(), "bash".into(), "-lc".into(), cmd.to_string()]);
             ("wsl.exe".into(), a)
         }
     }
@@ -172,10 +175,43 @@ mod tests {
         assert_eq!(to_wsl(cwd).as_deref(), Some("/mnt/c/Users/Jörg Müller/Kurs 1"));
         let (p, a) = wrap_command("make html", cwd, Platform::Windows, None);
         assert_eq!(p, "wsl.exe");
-        assert_eq!(a, ["--cd", "/mnt/c/Users/Jörg Müller/Kurs 1", "--", "bash", "-lc", "make html"]);
+        assert_eq!(a, ["--cd", "/mnt/c/Users/Jörg Müller/Kurs 1", "-e", "bash", "-lc", "make html"]);
         let (_, a) = wrap_command("x", cwd, Platform::Windows, Some("Ubuntu"));
         assert_eq!(&a[..4], ["-d", "Ubuntu", "--cd", "/mnt/c/Users/Jörg Müller/Kurs 1"]);
-        assert_eq!(&a[4..], ["--", "bash", "-lc", "x"]);
+        assert_eq!(&a[4..], ["-e", "bash", "-lc", "x"]);
+    }
+
+    /// `wsl.exe -- <cmd>` hands the rest to the distro's default shell, which expands `$`,
+    /// `$()`, backticks and `\` a second time; `-e` runs `bash -lc` directly.
+    #[test]
+    fn wrap_windows_execs_bash_without_default_shell() {
+        let root = Path::new(r"C:\Kurse\Woche $1 $(x)");
+        let d = Deck {
+            name: "w1".into(),
+            folder: root.join("Demo `x`"),
+            group: "g".into(),
+            markdown: Some(root.join("Demo `x`").join("w1.md")),
+            pdf_file: None,
+        };
+        let e = Env { has_heavy: false, has_make: true, has_makefile: true };
+        let cmd = build_command(BuildKind::Html, &d, root, &e, &CourseSettings::default());
+        assert_eq!(cmd, "make -C 'Demo `x`' html");
+        let (p, a) = wrap_command(&cmd, root, Platform::Windows, None);
+        assert_eq!(p, "wsl.exe");
+        assert!(!a.iter().any(|x| x == "--"), "no default-shell form: {a:?}");
+        assert_eq!(a, ["--cd", "/mnt/c/Kurse/Woche $1 $(x)", "-e", "bash", "-lc", "make -C 'Demo `x`' html"]);
+    }
+
+    #[test]
+    fn wrap_windows_takes_distro_from_wsl_unc_root() {
+        let root = Path::new(r"\\wsl.localhost\Debian\home\u\kurs");
+        let (_, a) = wrap_command("x", root, Platform::Windows, None);
+        assert_eq!(a, ["-d", "Debian", "--cd", "/home/u/kurs", "-e", "bash", "-lc", "x"]);
+        let (_, a) = wrap_command("x", root, Platform::Windows, Some(""));
+        assert_eq!(&a[..2], ["-d", "Debian"]);
+        // The setting wins.
+        let (_, a) = wrap_command("x", root, Platform::Windows, Some("Ubuntu"));
+        assert_eq!(&a[..2], ["-d", "Ubuntu"]);
     }
 
     #[test]

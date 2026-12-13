@@ -23,7 +23,7 @@ pub use staleness::{stale_kinds, BuildKind};
 pub use build::{build_command, wrap_command, Env, Platform};
 pub use settings::{AgentKind, CourseSettings, SettingsStore, DEFAULT_CLAUDE_COMMAND};
 pub use shell::sh_quote;
-pub use wsl::{from_wsl, is_wsl_unc, to_wsl};
+pub use wsl::{distro_of, effective_distro, from_wsl, is_wsl_unc, to_wsl};
 pub use context::{context_line, style_guide, TurnContext, NO_COMMIT};
 pub use hooks::{claude_settings_json, parse_hook, HookEvent, HookRequest, HookResponse, MAX_PAYLOAD};
 pub use scan::{changed_files, first_changed_slide, scan_tree, TreeState};

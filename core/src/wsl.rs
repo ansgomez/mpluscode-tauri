@@ -60,6 +60,23 @@ pub fn from_wsl(linux: &str, distro: &str) -> PathBuf {
     PathBuf::from(format!("\\\\wsl.localhost\\{distro}\\{tail}"))
 }
 
+/// The distro a `\\wsl.localhost\<distro>\...` or `\\wsl$\<distro>\...` path is in.
+pub fn distro_of(path: &Path) -> Option<String> {
+    let s = normalize(&path.to_string_lossy());
+    let rest = unc_rest(&s)?;
+    let d = rest.split(['\\', '/']).next().unwrap_or("");
+    (!d.is_empty()).then(|| d.to_string())
+}
+
+/// The distro commands for `root` run in: the setting if set, else the distro of a WSL UNC
+/// root (a folder in a non-default distro), else `None` (the default distro).
+pub fn effective_distro(setting: Option<&str>, root: &Path) -> Option<String> {
+    match setting.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(d) => Some(d.to_string()),
+        None => distro_of(root),
+    }
+}
+
 /// Whether `path` is a `\\wsl.localhost\...` or `\\wsl$\...` UNC path.
 pub fn is_wsl_unc(path: &Path) -> bool {
     unc_rest(&normalize(&path.to_string_lossy())).is_some()
@@ -132,6 +149,21 @@ mod tests {
             let back = from_wsl(&l, "Ubuntu");
             assert_eq!(back, PathBuf::from(p).clone());
         }
+    }
+
+    #[test]
+    fn distro_from_unc_root_when_setting_empty() {
+        let p = Path::new(r"\\wsl.localhost\Debian\home\u\kurs");
+        assert_eq!(effective_distro(None, p).as_deref(), Some("Debian"));
+        assert_eq!(effective_distro(Some(""), p).as_deref(), Some("Debian"));
+        assert_eq!(effective_distro(Some("  "), p).as_deref(), Some("Debian"));
+        assert_eq!(effective_distro(None, Path::new(r"\\wsl$\Ubuntu-22.04")).as_deref(), Some("Ubuntu-22.04"));
+        assert_eq!(effective_distro(None, Path::new("//wsl.localhost/Arch/home")).as_deref(), Some("Arch"));
+        // The setting wins; drive paths and other folders keep the default distro.
+        assert_eq!(effective_distro(Some("Ubuntu"), p).as_deref(), Some("Ubuntu"));
+        assert_eq!(effective_distro(None, Path::new(r"C:\Kurs")), None);
+        assert_eq!(effective_distro(Some("Ubuntu"), Path::new(r"C:\Kurs")).as_deref(), Some("Ubuntu"));
+        assert_eq!(effective_distro(None, Path::new(r"\\server\share")), None);
     }
 
     #[test]

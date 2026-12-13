@@ -62,11 +62,17 @@ impl SettingsStore {
             .unwrap_or_default()
     }
 
-    /// Atomic: write a temp file in the same directory, then rename over the target.
+    /// Atomic: write a temp file in the same directory, then rename over the target. A target
+    /// that does not parse (it was read as empty) is first copied to `<name>.bak`.
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir)?;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if let Ok(old) = std::fs::read(path) {
+            if serde_json::from_slice::<SettingsStore>(&old).is_err() {
+                std::fs::write(dir.join(format!("{name}.bak")), &old)?;
+            }
+        }
         let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
         let json = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
         let res = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, path));
@@ -154,6 +160,24 @@ mod tests {
         let bad = dir.path().join("bad.json");
         std::fs::write(&bad, "{ not json").unwrap();
         assert_eq!(SettingsStore::load(&bad), SettingsStore::default());
+    }
+
+    #[test]
+    fn corrupt_file_is_backed_up_before_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let bak = dir.path().join("settings.json.bak");
+        std::fs::write(&file, "{ not json").unwrap();
+        let mut st = SettingsStore::load(&file);
+        st.add_recent(Path::new("/a"));
+        st.save(&file).unwrap();
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), "{ not json");
+        assert_eq!(SettingsStore::load(&file), st);
+        // A valid file is overwritten without a new backup.
+        std::fs::remove_file(&bak).unwrap();
+        st.add_recent(Path::new("/b"));
+        st.save(&file).unwrap();
+        assert!(!bak.exists());
     }
 
     #[test]
