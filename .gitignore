@@ -4,3 +4,4 @@ dist/
 /docs/superpowers/
 /.superpowers/
 .DS_Store
+/app/src-tauri/gen/
