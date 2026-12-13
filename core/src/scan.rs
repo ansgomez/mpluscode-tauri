@@ -51,7 +51,7 @@ fn walk(dir: &Path, rel: &str, exclude: &[PathBuf], out: &mut BTreeMap<String, [
         if ty.is_symlink() { continue; }
         if ty.is_dir() {
             if skip_dir(&name) { continue; }
-            let _ = walk(&path, &rel_path, exclude, out);
+            walk(&path, &rel_path, exclude, out)?;
         } else if ty.is_file() {
             if SKIPPED_FILES.contains(&name.as_str()) || exclude.iter().any(|e| *e == path) { continue; }
             match hash_file(&path) {
@@ -137,6 +137,20 @@ mod tests {
         std::os::unix::fs::symlink(r.join("a/f.md"), r.join("link.md")).unwrap();
         let st = scan_tree(r, &[]).unwrap();
         assert_eq!(st.0.keys().cloned().collect::<Vec<_>>(), vec!["a/f.md"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_subdirectory_fails_the_scan() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        put(r, "ok.md", "1");
+        put(r, "locked/f.md", "2");
+        fs::set_permissions(r.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        let res = scan_tree(r, &[]);
+        fs::set_permissions(r.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(res.is_err(), "scan must fail, not drop the subtree: {res:?}");
     }
 
     #[test]
