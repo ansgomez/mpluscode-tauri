@@ -1,0 +1,1383 @@
+//! The open course: selection, turns (from hooks, or from file watching), builds, and the
+//! events the UI gets. No Tauri types: events go through `EventSink`.
+
+use crate::agent;
+use crate::builds::{BuildJob, BuildQueue, BuildRunner, BuildState, ProcessRunner, StatusFn, RETRY_DELAY};
+use crate::state::{AgentObserver, AppState};
+use crate::watch::{relative, Debouncer, Hit, PathsFn, Watcher, WatchMap, POLL_INTERVAL};
+use mpluscode_core::{
+    build_command, changed_files, context_line, course_root, first_changed_slide, is_wsl_unc, open_course,
+    parse_slides, pdf_projects, scan_tree, stale_kinds, style_guide, to_wsl, wrap_command, BuildKind, Course,
+    CourseKind, CourseSettings, Env, HookEvent, Platform, SettingsStore, TreeState, TurnContext,
+};
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::{BTreeSet, HashMap};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::Duration;
+
+/// PDF reload after the file has been quiet this long.
+pub const RELOAD_QUIET: Duration = Duration::from_secs(1);
+/// A watch turn (generic profile) ends after this long without changes (as Swift GenericTurns).
+pub const TURN_QUIET: Duration = Duration::from_secs(3);
+/// Claude with hooks changed files and no hook call came this long after: hooks are unreachable.
+pub const HOOK_GRACE: Duration = Duration::from_secs(15);
+/// The longest a prompt waits for its baseline scan; later, the turn is untracked.
+pub const SCAN_TIMEOUT: Duration = Duration::from_secs(8);
+
+// MARK: views and events
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeckView {
+    pub name: String,
+    pub group: String,
+    pub pdf: String,
+    pub html: Option<String>,
+    pub is_pdf_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CourseView {
+    pub root: String,
+    pub kind: CourseKind,
+    pub decks: Vec<DeckView>,
+    /// The entry to select first (the application folder that was opened, else 0).
+    pub initial_deck: usize,
+}
+
+impl CourseView {
+    pub fn of(course: &Course, initial_deck: usize) -> Self {
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        CourseView {
+            root: s(&course.root),
+            kind: course.kind,
+            decks: course
+                .decks
+                .iter()
+                .map(|d| DeckView {
+                    name: d.name.clone(),
+                    group: d.group.clone(),
+                    pdf: s(&d.pdf()),
+                    html: (!d.is_pdf_only()).then(|| s(&d.html())),
+                    is_pdf_only: d.is_pdf_only(),
+                })
+                .collect(),
+            initial_deck,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SlideView {
+    pub number: usize,
+    pub title: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TurnEnded {
+    pub changed_decks: Vec<usize>,
+    /// (deck, slide)
+    pub jump: Option<(usize, usize)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BuildStatus {
+    pub deck_index: usize,
+    pub kind: String,
+    pub state: BuildState,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppEvent {
+    TurnEnded(TurnEnded),
+    FileChanged { deck_index: usize },
+    CourseChanged(CourseView),
+    BuildStatus(BuildStatus),
+    HooksUnreachable,
+}
+
+impl AppEvent {
+    pub fn name(&self) -> &'static str {
+        match self {
+            AppEvent::TurnEnded(_) => "turn-ended",
+            AppEvent::FileChanged { .. } => "file-changed",
+            AppEvent::CourseChanged(_) => "course-changed",
+            AppEvent::BuildStatus(_) => "build-status",
+            AppEvent::HooksUnreachable => "hooks-unreachable",
+        }
+    }
+
+    pub fn payload(&self) -> Value {
+        match self {
+            AppEvent::TurnEnded(t) => serde_json::to_value(t),
+            AppEvent::FileChanged { deck_index } => Ok(serde_json::json!({ "deck_index": deck_index })),
+            AppEvent::CourseChanged(c) => serde_json::to_value(c),
+            AppEvent::BuildStatus(b) => serde_json::to_value(b),
+            AppEvent::HooksUnreachable => Ok(Value::Null),
+        }
+        .unwrap_or(Value::Null)
+    }
+}
+
+/// Where events go (Tauri events in the app, a recorder in tests).
+pub trait EventSink: Send + Sync + 'static {
+    fn emit(&self, event: AppEvent);
+}
+
+// MARK: configuration
+
+/// Hashes the course tree (counted in tests).
+pub trait Scanner: Send + Sync + 'static {
+    fn scan(&self, root: &Path, exclude: &[PathBuf]) -> io::Result<TreeState>;
+}
+
+pub struct TreeScanner;
+
+impl Scanner for TreeScanner {
+    fn scan(&self, root: &Path, exclude: &[PathBuf]) -> io::Result<TreeState> {
+        scan_tree(root, exclude)
+    }
+}
+
+/// Whether `make` exists where builds run (login shell PATH, or inside WSL).
+pub type MakeProbe = Arc<dyn Fn(Platform, Option<&str>) -> bool + Send + Sync>;
+
+pub struct SessionConfig {
+    pub platform: Platform,
+    pub scanner: Arc<dyn Scanner>,
+    pub runner: Arc<dyn BuildRunner>,
+    pub make_probe: MakeProbe,
+    pub retry_delay: Duration,
+    pub reload_quiet: Duration,
+    pub turn_quiet: Duration,
+    pub hook_grace: Duration,
+    pub scan_timeout: Duration,
+    /// Start file watchers (off in tests that feed paths by hand).
+    pub watch: bool,
+    /// Builds get the login shell's PATH (Unix).
+    pub login_path: bool,
+}
+
+impl SessionConfig {
+    pub fn real() -> Self {
+        SessionConfig {
+            platform: agent::host_platform(),
+            scanner: Arc::new(TreeScanner),
+            runner: Arc::new(ProcessRunner::default()),
+            make_probe: Arc::new(probe_make),
+            retry_delay: RETRY_DELAY,
+            reload_quiet: RELOAD_QUIET,
+            turn_quiet: TURN_QUIET,
+            hook_grace: HOOK_GRACE,
+            scan_timeout: SCAN_TIMEOUT,
+            watch: true,
+            login_path: true,
+        }
+    }
+}
+
+/// `make` on the login shell's PATH (Unix), or `command -v make` inside WSL (Windows).
+pub fn probe_make(platform: Platform, distro: Option<&str>) -> bool {
+    match platform {
+        Platform::Unix => {
+            let path = agent::user_path().or_else(|| std::env::var("PATH").ok()).unwrap_or_default();
+            std::env::split_paths(&path).any(|d| is_executable(&d.join("make")))
+        }
+        Platform::Windows => {
+            let mut c = std::process::Command::new("wsl.exe");
+            if let Some(d) = distro.filter(|d| !d.is_empty()) {
+                c.args(["-d", d]);
+            }
+            c.args(["-e", "sh", "-lc", "command -v make"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            }
+            c.status().is_ok_and(|s| s.success())
+        }
+    }
+}
+
+fn is_executable(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        p.is_file()
+    }
+}
+
+/// How the agent sees `p`: a WSL path on Windows, else relative to the root (absolute outside).
+pub fn path_for_agent(platform: Platform, root: &Path, p: &Path) -> String {
+    match platform {
+        Platform::Windows => to_wsl(p).unwrap_or_else(|| p.to_string_lossy().into_owned()),
+        Platform::Unix => relative(p, root).filter(|r| !r.is_empty()).unwrap_or_else(|| p.to_string_lossy().into_owned()),
+    }
+}
+
+/// The deck whose folder holds `path` (the deepest one).
+fn deck_for(course: &Course, path: &Path) -> Option<usize> {
+    course
+        .decks
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| !d.is_pdf_only() && path.starts_with(&d.folder))
+        .max_by_key(|(_, d)| d.folder.components().count())
+        .map(|(i, _)| i)
+}
+
+/// Decks a turn changed (by folder) and where to jump: the first changed slide of the open
+/// deck if it changed, else of the first changed deck (slide 1 when none is known).
+/// `texts`: the decks' Markdown at the turn's start.
+pub fn turn_changes(
+    course: &Course,
+    before: &TreeState,
+    after: &TreeState,
+    texts: &HashMap<usize, String>,
+    open: Option<usize>,
+) -> (Vec<usize>, Option<(usize, usize)>) {
+    let decks: BTreeSet<usize> = changed_files(before, after)
+        .iter()
+        .filter_map(|f| deck_for(course, &course.root.join(f)))
+        .collect();
+    let slide_of = |i: usize| {
+        let d = &course.decks[i];
+        let now = d.markdown.as_ref().and_then(|m| std::fs::read_to_string(m).ok()).unwrap_or_default();
+        first_changed_slide(d, texts.get(&i).map(String::as_str).unwrap_or(""), &now)
+    };
+    let jump = match open.filter(|o| decks.contains(o)) {
+        Some(o) => slide_of(o).map(|s| (o, s)),
+        None => decks.first().map(|&f| (f, slide_of(f).unwrap_or(1))),
+    };
+    (decks.into_iter().collect(), jump)
+}
+
+fn outputs(course: &Course) -> Vec<PathBuf> {
+    course.decks.iter().filter(|d| !d.is_pdf_only()).flat_map(|d| [d.pdf(), d.html()]).collect()
+}
+
+fn read_texts(course: &Course) -> HashMap<usize, String> {
+    course
+        .decks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| Some((i, std::fs::read_to_string(d.markdown.as_ref()?).ok()?)))
+        .collect()
+}
+
+/// What the poller watches in a `\\wsl.localhost\` folder.
+fn poll_targets(course: &Course) -> Vec<PathBuf> {
+    let mut t = BTreeSet::new();
+    for d in &course.decks {
+        if d.is_pdf_only() {
+            if let Some(out) = d.pdf().parent() {
+                t.insert(out.to_path_buf());
+            }
+        } else {
+            t.insert(d.folder.join("figures"));
+        }
+        t.insert(d.folder.clone());
+    }
+    t.into_iter().collect()
+}
+
+fn kind_word(k: BuildKind) -> &'static str {
+    match k {
+        BuildKind::Pdf => "pdf",
+        BuildKind::Html => "html",
+    }
+}
+
+// MARK: session
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum AgentMode {
+    #[default]
+    Off,
+    Hooks,
+    Generic,
+}
+
+#[derive(Default)]
+struct State {
+    course: Option<Course>,
+    folder: Option<PathBuf>,
+    key: Option<PathBuf>,
+    settings: CourseSettings,
+    deck: Option<usize>,
+    slide: Option<usize>,
+    epoch: u64,
+    has_make: Option<bool>,
+    agent: AgentMode,
+    hooks_seen: bool,
+    /// Claude's hooks are unreachable: turns come from file watching.
+    fallback: bool,
+    map: WatchMap,
+}
+
+impl State {
+    /// Turns come from file watching.
+    fn watching(&self) -> bool {
+        self.agent == AgentMode::Generic || (self.agent == AgentMode::Hooks && self.fallback)
+    }
+}
+
+struct OpenTurn {
+    epoch: u64,
+    baseline: Option<TreeState>,
+    texts: HashMap<usize, String>,
+}
+
+#[derive(Default)]
+struct TurnSlot {
+    open: Option<OpenTurn>,
+}
+
+pub struct Session {
+    app: Arc<AppState>,
+    sink: Arc<dyn EventSink>,
+    cfg: SessionConfig,
+    builds: BuildQueue,
+    state: Mutex<State>,
+    /// Serialises turn starts and ends (hook calls run concurrently). Lock before `state`.
+    turn: Mutex<TurnSlot>,
+    /// Watched changes since the open watch turn began.
+    pending: AtomicBool,
+    /// The hook grace timer runs.
+    grace_armed: AtomicBool,
+    unreachable_reported: AtomicBool,
+    reload_set: Mutex<BTreeSet<(u64, usize)>>,
+    reload: Debouncer,
+    quiet: Debouncer,
+    grace: Debouncer,
+    watcher: Mutex<Option<Watcher>>,
+    me: Weak<Session>,
+}
+
+struct Observer(Weak<Session>);
+
+impl AgentObserver for Observer {
+    fn agent_started(&self, generic: bool, hooks: bool) {
+        if let Some(s) = self.0.upgrade() {
+            s.agent_started(generic, hooks);
+        }
+    }
+    fn agent_stopped(&self) {
+        if let Some(s) = self.0.upgrade() {
+            s.agent_stopped();
+        }
+    }
+}
+
+impl Session {
+    pub fn new(app: Arc<AppState>, sink: Arc<dyn EventSink>, cfg: SessionConfig) -> Arc<Session> {
+        Arc::new_cyclic(|me: &Weak<Session>| {
+            let w = me.clone();
+            let status: StatusFn = Arc::new(move |job, st, msg| {
+                if let Some(s) = w.upgrade() {
+                    s.build_status(job, st, msg);
+                }
+            });
+            let builds = BuildQueue::new(cfg.runner.clone(), cfg.retry_delay, status);
+            let timer = |f: fn(&Session), d: Duration| {
+                let w = me.clone();
+                Debouncer::new(d, move || {
+                    if let Some(s) = w.upgrade() {
+                        f(&s);
+                    }
+                })
+            };
+            Session {
+                reload: timer(Session::reload_due, cfg.reload_quiet),
+                quiet: timer(Session::quiet_due, cfg.turn_quiet),
+                grace: timer(Session::grace_due, cfg.hook_grace),
+                app,
+                sink,
+                cfg,
+                builds,
+                state: Mutex::new(State::default()),
+                turn: Mutex::new(TurnSlot::default()),
+                pending: AtomicBool::new(false),
+                grace_armed: AtomicBool::new(false),
+                unreachable_reported: AtomicBool::new(false),
+                reload_set: Mutex::new(BTreeSet::new()),
+                watcher: Mutex::new(None),
+                me: me.clone(),
+            }
+        })
+    }
+
+    /// Routes the app's hook calls and agent starts/exits here.
+    pub fn install(self: &Arc<Self>) {
+        let w = Arc::downgrade(self);
+        *self.app.hook_handler.write().unwrap() = Some(Arc::new(move |e| w.upgrade().and_then(|s| s.handle_hook(e))));
+        *self.app.agent_observer.write().unwrap() = Some(Arc::new(Observer(Arc::downgrade(self))));
+    }
+
+    fn st(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
+    }
+
+    fn emit(&self, e: AppEvent) {
+        self.sink.emit(e);
+    }
+
+    // MARK: opening and settings
+
+    pub fn open_folder(&self, folder: &Path) -> Result<CourseView, String> {
+        let key = course_root(folder);
+        let settings = {
+            let _g = self.app.settings_lock.lock().unwrap();
+            SettingsStore::load(&self.app.settings_path).course(&key)
+        };
+        let course = Self::open_with(folder, &settings)?;
+        let view = self.install_course(folder.to_path_buf(), key, settings, course);
+        let _g = self.app.settings_lock.lock().unwrap();
+        let mut store = SettingsStore::load(&self.app.settings_path);
+        store.add_recent(folder);
+        if let Err(e) = store.save(&self.app.settings_path) {
+            eprintln!("M+Code: cannot save the recent folders: {e}");
+        }
+        Ok(view)
+    }
+
+    fn open_with(folder: &Path, s: &CourseSettings) -> Result<Course, String> {
+        let root = s.root_override.as_deref().filter(|p| !p.as_os_str().to_string_lossy().trim().is_empty());
+        open_course(folder, s.kind, root).map_err(|e| e.to_string())
+    }
+
+    fn install_course(&self, folder: PathBuf, key: PathBuf, settings: CourseSettings, course: Course) -> CourseView {
+        let initial = if course.kind == CourseKind::Pdf {
+            course.decks.iter().position(|d| d.folder == folder).unwrap_or(0)
+        } else {
+            0
+        };
+        let view = CourseView::of(&course, initial);
+        let switching = {
+            let st = self.st();
+            st.key.as_deref() != Some(&key) || st.course.as_ref().map(|c| &c.root) != Some(&course.root)
+        };
+        if switching {
+            // The old course's agent runs in the old root; its exit is no turn of this one.
+            {
+                let mut st = self.st();
+                st.agent = AgentMode::Off;
+                st.fallback = false;
+            }
+            self.app.stop_agent();
+        }
+        self.builds.clear();
+        self.quiet.cancel();
+        self.pending.store(false, Ordering::SeqCst);
+        let watching = {
+            let mut t = self.turn.lock().unwrap();
+            t.open = None;
+            let mut st = self.st();
+            st.epoch += 1;
+            st.map = WatchMap::new(&course, None);
+            *self.app.root.lock().unwrap() = Some(course.root.clone());
+            *self.app.key.lock().unwrap() = Some(key.clone());
+            st.course = Some(course);
+            st.folder = Some(folder);
+            st.key = Some(key);
+            st.settings = settings;
+            st.deck = None;
+            st.slide = None;
+            st.has_make = None;
+            st.watching()
+        };
+        self.restart_watcher();
+        if watching {
+            self.begin_watch_async();
+        }
+        view
+    }
+
+    pub fn recent_folders(&self) -> Vec<String> {
+        let _g = self.app.settings_lock.lock().unwrap();
+        SettingsStore::load(&self.app.settings_path).recent.iter().map(|p| p.to_string_lossy().into_owned()).collect()
+    }
+
+    pub fn get_settings(&self) -> CourseSettings {
+        self.st().settings.clone()
+    }
+
+    /// Saves the open course's settings; a new kind or root reopens the folder
+    /// (`course-changed`). The stored agent session id is kept.
+    pub fn set_settings(&self, mut new: CourseSettings) -> Result<Option<CourseView>, String> {
+        let (key, folder, old) = {
+            let st = self.st();
+            (st.key.clone(), st.folder.clone(), st.settings.clone())
+        };
+        let (Some(key), Some(folder)) = (key, folder) else { return Err("No folder is open.".into()) };
+        let reopen = old.kind != new.kind || old.root_override != new.root_override;
+        // A kind or root that does not open is refused (nothing saved).
+        let course = if reopen { Some(Self::open_with(&folder, &new)?) } else { None };
+        {
+            let _g = self.app.settings_lock.lock().unwrap();
+            let mut store = SettingsStore::load(&self.app.settings_path);
+            new.session_id = store.course(&key).session_id;
+            store.set_course(&key, new.clone());
+            store.save(&self.app.settings_path).map_err(|e| format!("Could not save the settings: {e}"))?;
+        }
+        let Some(course) = course else {
+            self.st().settings = new;
+            return Ok(None);
+        };
+        let view = self.install_course(folder, key, new, course);
+        self.emit(AppEvent::CourseChanged(view.clone()));
+        Ok(Some(view))
+    }
+
+    // MARK: selection
+
+    /// The deck (index into the course's list) and slide the user looks at. A newly selected
+    /// deck gets its stale outputs built.
+    pub fn select(&self, deck: Option<usize>, slide: Option<usize>) -> Result<(), String> {
+        let build = {
+            let mut st = self.st();
+            let course = st.course.as_ref().ok_or("No folder is open.")?;
+            if deck.is_some_and(|d| d >= course.decks.len()) {
+                return Err("No such deck.".into());
+            }
+            let changed = st.deck != deck;
+            if changed {
+                st.map = WatchMap::new(course, deck);
+            }
+            st.deck = deck;
+            st.slide = slide;
+            changed.then_some(deck).flatten()
+        };
+        if let Some(d) = build {
+            self.ensure_built(d);
+        }
+        Ok(())
+    }
+
+    pub fn deck_slides(&self, deck: usize) -> Result<Vec<SlideView>, String> {
+        let d = self.st().course.as_ref().and_then(|c| c.decks.get(deck).cloned()).ok_or("No such deck.")?;
+        let Some(md) = d.markdown else { return Ok(vec![]) };
+        let text = std::fs::read_to_string(&md).map_err(|e| format!("Could not read {}: {e}", md.display()))?;
+        Ok(parse_slides(&text).into_iter().map(|s| SlideView { number: s.number, title: s.title, text: s.text }).collect())
+    }
+
+    /// The context line for the current selection (also what a prompt gets).
+    pub fn context(&self) -> String {
+        let (course, deck, slide, settings) = {
+            let st = self.st();
+            let course = st.course.clone().unwrap_or(Course { root: PathBuf::new(), decks: vec![], kind: CourseKind::Marp });
+            let deck = st.deck.and_then(|i| course.decks.get(i).cloned());
+            (course, deck, st.slide, st.settings.clone())
+        };
+        let slide = slide.and_then(|n| {
+            let text = std::fs::read_to_string(deck.as_ref()?.markdown.as_ref()?).ok()?;
+            parse_slides(&text).into_iter().find(|s| s.number == n)
+        });
+        let style = (course.kind == CourseKind::Marp && !course.root.as_os_str().is_empty())
+            .then(|| style_guide(&course.root, deck.as_ref().map(|d| d.folder.as_path())))
+            .flatten();
+        let ctx = TurnContext { deck, slide, commit_only_when_asked: settings.commit_only_when_asked, style_guide: style };
+        let (platform, root) = (self.cfg.platform, course.root.clone());
+        context_line(&ctx, &course, &|p| path_for_agent(platform, &root, p))
+    }
+
+    // MARK: builds
+
+    fn job(&self, deck_index: usize, kind: BuildKind) -> Option<BuildJob> {
+        let (course, settings, epoch, cached) = {
+            let st = self.st();
+            (st.course.clone()?, st.settings.clone(), st.epoch, st.has_make)
+        };
+        let deck = course.decks.get(deck_index).filter(|d| !d.is_pdf_only())?;
+        let has_make = cached.unwrap_or_else(|| {
+            let b = (self.cfg.make_probe)(self.cfg.platform, settings.wsl_distro.as_deref());
+            let mut st = self.st();
+            if st.epoch == epoch {
+                st.has_make = Some(b);
+            }
+            b
+        });
+        let env = Env {
+            has_heavy: course.root.join("toolkit/tools/heavy.sh").is_file(),
+            has_makefile: deck.folder.join("Makefile").is_file(),
+            has_make,
+        };
+        let cmd = build_command(kind, deck, &course.root, &env, &settings);
+        let (program, args) = wrap_command(&cmd, &course.root, self.cfg.platform, settings.wsl_distro.as_deref());
+        let mut env = vec![];
+        if self.cfg.platform == Platform::Unix && self.cfg.login_path {
+            if let Some(p) = agent::user_path() {
+                env.push(("PATH".to_string(), p));
+            }
+        }
+        Some(BuildJob { epoch, deck_index, kind, program, args, env })
+    }
+
+    /// Queues the stale outputs of deck `i`.
+    fn ensure_built(&self, i: usize) {
+        let deck = self.st().course.as_ref().and_then(|c| c.decks.get(i).cloned());
+        let Some(deck) = deck else { return };
+        for kind in stale_kinds(&deck) {
+            if let Some(j) = self.job(i, kind) {
+                self.builds.enqueue(j);
+            }
+        }
+    }
+
+    /// Builds both outputs of deck `i` now.
+    pub fn rebuild(&self, i: usize) -> Result<(), String> {
+        let ok = self.st().course.as_ref().and_then(|c| c.decks.get(i)).is_some_and(|d| !d.is_pdf_only());
+        if !ok {
+            return Err("This entry has nothing to build.".into());
+        }
+        for kind in [BuildKind::Pdf, BuildKind::Html] {
+            if let Some(j) = self.job(i, kind) {
+                self.builds.enqueue(j);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn build_log(&self) -> String {
+        self.builds.log()
+    }
+
+    /// Waits for the queued builds (tests).
+    pub fn wait_builds(&self, timeout: Duration) -> bool {
+        self.builds.wait_idle(timeout)
+    }
+
+    fn build_status(&self, job: &BuildJob, state: BuildState, message: &str) {
+        let open = {
+            let st = self.st();
+            if st.epoch != job.epoch {
+                return;
+            }
+            st.deck
+        };
+        self.emit(AppEvent::BuildStatus(BuildStatus {
+            deck_index: job.deck_index,
+            kind: kind_word(job.kind).into(),
+            state,
+            message: message.into(),
+        }));
+        if state == BuildState::Ok && open == Some(job.deck_index) {
+            self.emit(AppEvent::FileChanged { deck_index: job.deck_index });
+        }
+    }
+
+    // MARK: turns from hooks
+
+    /// A hook call (on its connection's thread); the context line for a submitted prompt.
+    pub fn handle_hook(&self, e: HookEvent) -> Option<String> {
+        let was_fallback = {
+            let mut st = self.st();
+            st.hooks_seen = true;
+            std::mem::replace(&mut st.fallback, false)
+        };
+        self.grace.cancel();
+        self.grace_armed.store(false, Ordering::SeqCst);
+        if was_fallback {
+            // Hooks work after all: the open watch turn ends at the next prompt or stop.
+            self.quiet.cancel();
+            self.pending.store(false, Ordering::SeqCst);
+        }
+        match e {
+            HookEvent::PromptSubmitted { .. } => Some(self.prompt_submitted()),
+            HookEvent::Stopped { .. } => {
+                self.end_turn(true);
+                None
+            }
+            HookEvent::Idle { .. } => {
+                self.end_turn(false);
+                None
+            }
+            HookEvent::ToolUsed { .. } => None,
+        }
+    }
+
+    /// Ends an open turn, then opens one with a baseline scan (Marp) and returns the line.
+    fn prompt_submitted(&self) -> String {
+        let mut t = self.turn.lock().unwrap();
+        if t.open.is_some() {
+            self.finish(&mut t, false);
+        }
+        let line = self.context();
+        t.open = self.open_turn(Some(self.cfg.scan_timeout));
+        line
+    }
+
+    /// Ends the open turn; with `always`, also without one (no baseline: reload and rebuild
+    /// stale outputs only).
+    fn end_turn(&self, always: bool) {
+        let mut t = self.turn.lock().unwrap();
+        if t.open.is_none() && !always {
+            return;
+        }
+        self.finish(&mut t, false);
+    }
+
+    /// A turn opened now: the course's hashes and deck texts (Marp), waiting at most
+    /// `timeout` for them (the turn is untracked after that).
+    fn open_turn(&self, timeout: Option<Duration>) -> Option<OpenTurn> {
+        let (course, epoch) = {
+            let st = self.st();
+            (st.course.clone()?, st.epoch)
+        };
+        if course.kind == CourseKind::Pdf {
+            return Some(OpenTurn { epoch, baseline: None, texts: HashMap::new() });
+        }
+        let scanner = self.cfg.scanner.clone();
+        let work = move || {
+            let state = scanner.scan(&course.root, &outputs(&course)).ok();
+            let texts = if state.is_some() { read_texts(&course) } else { HashMap::new() };
+            (state, texts)
+        };
+        let (baseline, texts) = match timeout {
+            None => work(),
+            Some(t) => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(work());
+                });
+                rx.recv_timeout(t).unwrap_or_default()
+            }
+        };
+        Some(OpenTurn { epoch, baseline, texts })
+    }
+
+    /// Ends the open turn (or a turn without baseline): finds what changed, rebuilds the open
+    /// deck's stale outputs, emits `turn-ended`. PDF projects: no scans, rediscovery. With
+    /// `next`, a watch turn opens with the end state as its baseline.
+    fn finish(&self, t: &mut TurnSlot, next: bool) {
+        let turn = t.open.take();
+        let (course, epoch, open) = {
+            let st = self.st();
+            let Some(course) = st.course.clone() else { return };
+            (course, st.epoch, st.deck)
+        };
+        let turn = turn.filter(|o| o.epoch == epoch);
+        if course.kind == CourseKind::Pdf {
+            if next {
+                t.open = Some(OpenTurn { epoch, baseline: None, texts: HashMap::new() });
+            }
+            let open = self.rediscover();
+            self.emit(AppEvent::TurnEnded(TurnEnded { changed_decks: open.into_iter().collect(), jump: None }));
+            return;
+        }
+        let base = turn.and_then(|o| Some((o.baseline?, o.texts)));
+        let end = if base.is_some() || next { self.cfg.scanner.scan(&course.root, &outputs(&course)).ok() } else { None };
+        let (changed_decks, jump) = match (&base, &end) {
+            (Some((b, texts)), Some(e)) => turn_changes(&course, b, e, texts, open),
+            _ => (vec![], None),
+        };
+        if next {
+            let texts = if end.is_some() { read_texts(&course) } else { HashMap::new() };
+            t.open = Some(OpenTurn { epoch, baseline: end, texts });
+        }
+        if let Some(d) = open {
+            self.ensure_built(d);
+        }
+        self.emit(AppEvent::TurnEnded(TurnEnded { changed_decks, jump }));
+    }
+
+    /// PDF project: new or removed entries become the course (`course-changed`, selection
+    /// kept by PDF path). Returns the open entry.
+    fn rediscover(&self) -> Option<usize> {
+        let (course, open) = {
+            let st = self.st();
+            (st.course.clone()?, st.deck)
+        };
+        let fresh = pdf_projects::open(&course.root);
+        if fresh.decks == course.decks || fresh.decks.is_empty() {
+            return open;
+        }
+        let open_pdf = open.and_then(|i| course.decks.get(i)).map(|d| d.pdf());
+        let new_open = open.map(|_| open_pdf.and_then(|p| fresh.decks.iter().position(|d| d.pdf() == p)).unwrap_or(0));
+        let view = CourseView::of(&fresh, new_open.unwrap_or(0));
+        {
+            let mut st = self.st();
+            st.map = WatchMap::new(&fresh, new_open);
+            st.deck = new_open;
+            st.course = Some(fresh);
+        }
+        self.restart_watcher();
+        self.emit(AppEvent::CourseChanged(view));
+        new_open
+    }
+
+    // MARK: turns from file watching
+
+    fn agent_started(&self, generic: bool, hooks: bool) {
+        self.grace.cancel();
+        self.grace_armed.store(false, Ordering::SeqCst);
+        self.quiet.cancel();
+        self.pending.store(false, Ordering::SeqCst);
+        // A restart: the previous run's turn is nobody's.
+        self.turn.lock().unwrap().open = None;
+        let (watching, unreachable) = {
+            let mut st = self.st();
+            st.agent = if generic { AgentMode::Generic } else { AgentMode::Hooks };
+            st.hooks_seen = false;
+            st.fallback = !generic && !hooks;
+            (st.watching(), st.fallback)
+        };
+        if unreachable {
+            self.report_unreachable();
+        }
+        if watching {
+            self.begin_watch_async();
+        }
+    }
+
+    fn agent_stopped(&self) {
+        self.quiet.cancel();
+        self.grace.cancel();
+        let was_watching = {
+            let mut st = self.st();
+            let w = st.watching();
+            st.agent = AgentMode::Off;
+            st.fallback = false;
+            w
+        };
+        if !was_watching {
+            return;
+        }
+        let mut t = self.turn.lock().unwrap();
+        if self.pending.swap(false, Ordering::SeqCst) {
+            self.finish(&mut t, false);
+        } else {
+            t.open = None;
+        }
+    }
+
+    fn report_unreachable(&self) {
+        if !self.unreachable_reported.swap(true, Ordering::SeqCst) {
+            self.emit(AppEvent::HooksUnreachable);
+        }
+    }
+
+    fn begin_watch_async(&self) {
+        let w = self.me.clone();
+        std::thread::spawn(move || {
+            if let Some(s) = w.upgrade() {
+                s.begin_watch();
+            }
+        });
+    }
+
+    /// Opens a watch turn (baseline now) unless a turn is open.
+    fn begin_watch(&self) {
+        let mut t = self.turn.lock().unwrap();
+        if !self.st().watching() || t.open.is_some() {
+            return;
+        }
+        t.open = self.open_turn(None);
+    }
+
+    /// Changed root-relative paths from the watcher.
+    pub fn files_changed(&self, paths: Vec<String>) {
+        let (epoch, pdf, mode, watching, hooks_seen, hits) = {
+            let st = self.st();
+            let hits: Vec<Hit> = paths.iter().filter_map(|p| st.map.classify(p)).collect();
+            let pdf = st.course.as_ref().is_some_and(|c| c.kind == CourseKind::Pdf);
+            (st.epoch, pdf, st.agent, st.watching(), st.hooks_seen, hits)
+        };
+        let mut activity = false;
+        let mut reload = false;
+        for h in &hits {
+            match h {
+                Hit::Output(i) => {
+                    self.reload_set.lock().unwrap().insert((epoch, *i));
+                    reload = true;
+                    activity |= pdf;
+                }
+                Hit::Source => activity = true,
+            }
+        }
+        if reload {
+            self.reload.poke();
+        }
+        if !activity {
+            return;
+        }
+        if watching {
+            self.pending.store(true, Ordering::SeqCst);
+            self.quiet.poke();
+        } else if mode == AgentMode::Hooks && !hooks_seen && !self.grace_armed.swap(true, Ordering::SeqCst) {
+            self.grace.poke();
+        }
+    }
+
+    fn reload_due(&self) {
+        let epoch = self.st().epoch;
+        let due: BTreeSet<usize> = std::mem::take(&mut *self.reload_set.lock().unwrap())
+            .into_iter()
+            .filter(|(e, _)| *e == epoch)
+            .map(|(_, i)| i)
+            .collect();
+        for deck_index in due {
+            self.emit(AppEvent::FileChanged { deck_index });
+        }
+    }
+
+    fn quiet_due(&self) {
+        if !self.pending.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let mut t = self.turn.lock().unwrap();
+        if !self.st().watching() {
+            return;
+        }
+        self.finish(&mut t, true);
+    }
+
+    fn grace_due(&self) {
+        {
+            let mut st = self.st();
+            if st.agent != AgentMode::Hooks || st.hooks_seen || st.fallback {
+                return;
+            }
+            st.fallback = true;
+        }
+        self.report_unreachable();
+        // The change that raised the alarm ends a turn after the quiet period.
+        self.begin_watch_async();
+        self.pending.store(true, Ordering::SeqCst);
+        self.quiet.poke();
+    }
+
+    fn restart_watcher(&self) {
+        if !self.cfg.watch {
+            return;
+        }
+        let course = self.st().course.clone();
+        let mut slot = self.watcher.lock().unwrap();
+        *slot = None;
+        let Some(course) = course else { return };
+        let w = self.me.clone();
+        let f: PathsFn = Arc::new(move |p| {
+            if let Some(s) = w.upgrade() {
+                s.files_changed(p);
+            }
+        });
+        if is_wsl_unc(&course.root) {
+            *slot = Some(Watcher::poll(&course.root, poll_targets(&course), POLL_INTERVAL, f));
+        } else {
+            match Watcher::events(&course.root, f) {
+                Ok(w) => *slot = Some(w),
+                Err(e) => eprintln!("M+Code: cannot watch {}: {e}", course.root.display()),
+            }
+        }
+    }
+
+    /// App quit: builds cancelled, watching ends.
+    pub fn shutdown(&self) {
+        *self.watcher.lock().unwrap() = None;
+        self.quiet.cancel();
+        self.reload.cancel();
+        self.grace.cancel();
+        self.builds.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mpluscode_core::NO_COMMIT;
+    use std::fs::{self, File, FileTimes};
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Instant, SystemTime};
+
+    #[derive(Default)]
+    struct Rec(Mutex<Vec<AppEvent>>);
+    impl EventSink for Rec {
+        fn emit(&self, e: AppEvent) {
+            self.0.lock().unwrap().push(e);
+        }
+    }
+    impl Rec {
+        fn all(&self) -> Vec<AppEvent> {
+            self.0.lock().unwrap().clone()
+        }
+        fn turns(&self) -> Vec<TurnEnded> {
+            self.all().into_iter().filter_map(|e| if let AppEvent::TurnEnded(t) = e { Some(t) } else { None }).collect()
+        }
+        fn wait_for(&self, what: &str, f: impl Fn(&[AppEvent]) -> bool) {
+            let t = Instant::now();
+            while !f(&self.all()) {
+                assert!(t.elapsed() < Duration::from_secs(10), "timed out waiting for {what}: {:?}", self.all());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Counting(AtomicUsize);
+    impl Scanner for Counting {
+        fn scan(&self, root: &Path, exclude: &[PathBuf]) -> io::Result<TreeState> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            scan_tree(root, exclude)
+        }
+    }
+
+    #[derive(Default)]
+    struct Runs(Mutex<Vec<(usize, BuildKind, Vec<String>)>>);
+    impl BuildRunner for Runs {
+        fn run(&self, job: &BuildJob, _log: &dyn Fn(&str)) -> io::Result<Option<i32>> {
+            self.0.lock().unwrap().push((job.deck_index, job.kind, job.args.clone()));
+            Ok(Some(0))
+        }
+    }
+    impl Runs {
+        fn kinds(&self) -> Vec<(usize, BuildKind)> {
+            self.0.lock().unwrap().iter().map(|r| (r.0, r.1)).collect()
+        }
+    }
+
+    struct Fx {
+        d: tempfile::TempDir,
+        s: Arc<Session>,
+        rec: Arc<Rec>,
+        scans: Arc<Counting>,
+        runs: Arc<Runs>,
+    }
+
+    impl Fx {
+        fn root(&self) -> PathBuf {
+            self.d.path().join("course")
+        }
+        fn scans(&self) -> usize {
+            self.scans.0.load(Ordering::SeqCst)
+        }
+    }
+
+    fn put(p: &Path, s: &str) {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, s).unwrap();
+    }
+
+    fn age(p: &Path, secs: i64) {
+        let t = if secs >= 0 {
+            SystemTime::now() - Duration::from_secs(secs as u64)
+        } else {
+            SystemTime::now() + Duration::from_secs((-secs) as u64)
+        };
+        File::options().write(true).open(p).unwrap().set_times(FileTimes::new().set_modified(t)).unwrap();
+    }
+
+    const DECK: &str = "---\nmarp: true\n---\n\n# One\n\n---\n\n# Two\n\n---\n\n# Three\n";
+
+    /// course/{AGENTS.md, l/a (deck, built), l/b (deck, built)}.
+    fn marp_fixture() -> Fx {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("course");
+        put(&root.join("AGENTS.md"), "rules");
+        for n in ["a", "b"] {
+            let dir = root.join("l").join(n);
+            put(&dir.join("Makefile"), &format!("DECK := {n}\n"));
+            put(&dir.join(format!("{n}.md")), DECK);
+            put(&dir.join(format!("{n}.pdf")), "%PDF");
+            put(&dir.join(format!("{n}.html")), "<html>");
+            age(&dir.join(format!("{n}.md")), 100);
+            age(&dir.join(format!("{n}.pdf")), 50);
+            age(&dir.join(format!("{n}.html")), 50);
+        }
+        fixture(d)
+    }
+
+    fn fixture(d: tempfile::TempDir) -> Fx {
+        let rec = Arc::new(Rec::default());
+        let scans = Arc::new(Counting::default());
+        let runs = Arc::new(Runs::default());
+        let app = AppState::new(d.path().join("settings.json"), d.path()).unwrap();
+        let cfg = SessionConfig {
+            platform: Platform::Unix,
+            scanner: scans.clone(),
+            runner: runs.clone(),
+            make_probe: Arc::new(|_, _| true),
+            retry_delay: Duration::from_millis(1),
+            reload_quiet: Duration::from_millis(50),
+            turn_quiet: Duration::from_millis(100),
+            hook_grace: Duration::from_millis(100),
+            scan_timeout: Duration::from_secs(5),
+            watch: false,
+            login_path: false,
+        };
+        let s = Session::new(app, rec.clone(), cfg);
+        s.install();
+        Fx { d, s, rec, scans, runs }
+    }
+
+    fn hook(fx: &Fx, e: HookEvent) -> Option<String> {
+        // Through AppState, as the hook server calls it.
+        fx.s.app.handle_hook(e)
+    }
+
+    #[test]
+    fn marp_turn_jumps_to_changed_slide_and_builds_only_stale_kinds() {
+        let fx = marp_fixture();
+        let root = fx.root();
+        let view = fx.s.open_folder(&root).unwrap();
+        assert_eq!(view.kind, CourseKind::Marp);
+        assert_eq!(view.decks.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        fx.s.select(Some(0), Some(1)).unwrap();
+        assert!(fx.s.wait_builds(Duration::from_secs(5)));
+        assert!(fx.runs.kinds().is_empty(), "outputs were fresh: {:?}", fx.runs.kinds());
+
+        let line = hook(&fx, HookEvent::PromptSubmitted { session_id: Some("s1".into()) }).unwrap();
+        assert!(line.starts_with("M+Code: the open deck is \"a\", file l/a/a.md."), "{line}");
+        assert!(line.contains("Selected slide: 1 \"One\""), "{line}");
+        assert!(line.ends_with(NO_COMMIT), "{line}");
+        assert_eq!(fx.scans(), 1);
+
+        // The agent edits slide 2; the html happens to be newer (only the pdf is stale).
+        let md = root.join("l/a/a.md");
+        fs::write(&md, DECK.replace("# Two", "# Two, edited")).unwrap();
+        age(&root.join("l/a/a.html"), -100);
+        assert_eq!(hook(&fx, HookEvent::Stopped { session_id: None }), None);
+        assert!(fx.s.wait_builds(Duration::from_secs(5)));
+
+        assert_eq!(fx.scans(), 2);
+        assert_eq!(fx.runs.kinds(), [(0, BuildKind::Pdf)]);
+        let args = &fx.runs.0.lock().unwrap()[0].2;
+        assert!(args.iter().any(|a| a.contains("make -C 'l/a' pdf")), "{args:?}");
+        assert_eq!(fx.rec.turns(), [TurnEnded { changed_decks: vec![0], jump: Some((0, 2)) }]);
+        fx.rec.wait_for("reload after the build", |e| e.contains(&AppEvent::FileChanged { deck_index: 0 }));
+        let states: Vec<BuildState> = fx
+            .rec
+            .all()
+            .into_iter()
+            .filter_map(|e| if let AppEvent::BuildStatus(b) = e { Some(b.state) } else { None })
+            .collect();
+        assert_eq!(states, [BuildState::Queued, BuildState::Running, BuildState::Ok]);
+    }
+
+    #[test]
+    fn jump_goes_to_another_deck_when_the_open_one_is_unchanged() {
+        let fx = marp_fixture();
+        let root = fx.root();
+        fx.s.open_folder(&root).unwrap();
+        fx.s.select(Some(0), None).unwrap();
+        hook(&fx, HookEvent::PromptSubmitted { session_id: None });
+        fs::write(root.join("l/b/b.md"), DECK.replace("# Three", "# 3")).unwrap();
+        put(&root.join("l/b/figures/x.svg"), "<svg/>");
+        put(&root.join("notes.txt"), "outside every deck");
+        hook(&fx, HookEvent::Stopped { session_id: None });
+        assert_eq!(fx.rec.turns(), [TurnEnded { changed_decks: vec![1], jump: Some((1, 3)) }]);
+        // Only the open deck is rebuilt (deck b is built when the UI selects it).
+        assert!(fx.s.wait_builds(Duration::from_secs(5)));
+        assert!(fx.runs.kinds().is_empty());
+    }
+
+    #[test]
+    fn stopped_without_open_turn_rebuilds_stale_only() {
+        let fx = marp_fixture();
+        let root = fx.root();
+        fx.s.open_folder(&root).unwrap();
+        fx.s.select(Some(1), None).unwrap();
+        fs::write(root.join("l/b/b.md"), "# changed\n").unwrap();
+        age(&root.join("l/b/b.pdf"), -100);
+        hook(&fx, HookEvent::Stopped { session_id: None });
+        // Idle without an open turn does nothing.
+        hook(&fx, HookEvent::Idle { session_id: None });
+        assert!(fx.s.wait_builds(Duration::from_secs(5)));
+        assert_eq!(fx.scans(), 0);
+        assert_eq!(fx.runs.kinds(), [(1, BuildKind::Html)]);
+        assert_eq!(fx.rec.turns(), [TurnEnded { changed_decks: vec![], jump: None }]);
+    }
+
+    #[test]
+    fn prompt_ends_an_open_turn_first() {
+        let fx = marp_fixture();
+        let root = fx.root();
+        fx.s.open_folder(&root).unwrap();
+        fx.s.select(Some(0), None).unwrap();
+        hook(&fx, HookEvent::PromptSubmitted { session_id: None });
+        fs::write(root.join("l/a/a.md"), DECK.replace("# One", "# 1")).unwrap();
+        hook(&fx, HookEvent::PromptSubmitted { session_id: None });
+        assert_eq!(fx.rec.turns(), [TurnEnded { changed_decks: vec![0], jump: Some((0, 1)) }]);
+        hook(&fx, HookEvent::Idle { session_id: None });
+        assert_eq!(fx.rec.turns().len(), 2);
+    }
+
+    fn pdf_fixture() -> Fx {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("course");
+        put(&root.join("apps/kit/merge.txt"), "output=K.pdf\n");
+        put(&root.join("apps/kit/out/K.pdf"), "%PDF");
+        put(&root.join("apps/kit/out/a.pdf"), "%PDF");
+        fixture(d)
+    }
+
+    #[test]
+    fn pdf_kind_turn_does_not_scan_and_rediscovers() {
+        let fx = pdf_fixture();
+        let root = fx.root();
+        let view = fx.s.open_folder(&root).unwrap();
+        assert_eq!(view.kind, CourseKind::Pdf);
+        assert!(view.decks[0].is_pdf_only && view.decks[0].html.is_none());
+        fx.s.select(Some(1), None).unwrap();
+        let line = hook(&fx, HookEvent::PromptSubmitted { session_id: None }).unwrap();
+        assert_eq!(line, format!("M+Code: the open PDF is apps/kit/out/a.pdf (application \"kit\"). {NO_COMMIT}"));
+        put(&root.join("apps/kit/out/0.pdf"), "%PDF");
+        hook(&fx, HookEvent::Stopped { session_id: None });
+        assert_eq!(fx.scans(), 0);
+        let ev = fx.rec.all();
+        let AppEvent::CourseChanged(c) = &ev[0] else { panic!("{ev:?}") };
+        assert_eq!(c.decks.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["K", "0", "a"]);
+        // The open entry keeps its PDF: now index 2.
+        assert_eq!(c.initial_deck, 2);
+        assert_eq!(ev[1], AppEvent::TurnEnded(TurnEnded { changed_decks: vec![2], jump: None }));
+        assert!(fx.s.context().contains("apps/kit/out/a.pdf"));
+        assert!(fx.runs.kinds().is_empty());
+    }
+
+    #[test]
+    fn pdf_file_change_reloads_once_after_quiet() {
+        let fx = pdf_fixture();
+        fx.s.open_folder(&fx.root()).unwrap();
+        fx.s.select(Some(0), None).unwrap();
+        for _ in 0..3 {
+            fx.s.files_changed(vec!["apps/kit/out/K.pdf".into(), "apps/kit/.git/x".into()]);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        fx.rec.wait_for("file-changed", |e| !e.is_empty());
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(fx.rec.all(), [AppEvent::FileChanged { deck_index: 0 }]);
+    }
+
+    #[test]
+    fn generic_agent_turns_end_after_quiet() {
+        let fx = marp_fixture();
+        let root = fx.root();
+        fx.s.open_folder(&root).unwrap();
+        fx.s.select(Some(0), None).unwrap();
+        fx.s.agent_started(true, false);
+        let t = Instant::now();
+        while fx.scans() < 1 && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Our own outputs do not make a turn.
+        fx.s.files_changed(vec!["l/a/a.pdf".into()]);
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(fx.rec.turns().is_empty());
+        fs::write(root.join("l/a/a.md"), DECK.replace("# Three", "# 3")).unwrap();
+        fx.s.files_changed(vec!["l/a/a.md".into()]);
+        fx.rec.wait_for("turn end", |e| e.iter().any(|e| matches!(e, AppEvent::TurnEnded(_))));
+        assert_eq!(fx.rec.turns(), [TurnEnded { changed_decks: vec![0], jump: Some((0, 3)) }]);
+        // The next watch turn starts from the end state: a second edit is its own turn.
+        fs::write(root.join("l/a/a.md"), DECK.replace("# One", "# 1").replace("# Three", "# 3")).unwrap();
+        fx.s.files_changed(vec!["l/a/a.md".into()]);
+        fx.rec.wait_for("second turn end", |e| e.iter().filter(|e| matches!(e, AppEvent::TurnEnded(_))).count() == 2);
+        assert_eq!(fx.rec.turns()[1], TurnEnded { changed_decks: vec![0], jump: Some((0, 1)) });
+        // Stopping with nothing pending ends no turn.
+        fx.s.agent_stopped();
+        fx.s.files_changed(vec!["l/a/a.md".into()]);
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(fx.rec.turns().len(), 2);
+    }
+
+    #[test]
+    fn hooks_unreachable_once_and_watch_fallback() {
+        let fx = marp_fixture();
+        let root = fx.root();
+        fx.s.open_folder(&root).unwrap();
+        fx.s.select(Some(0), None).unwrap();
+        // Claude without the hook settings file.
+        fx.s.agent_started(false, false);
+        fx.s.agent_started(false, false);
+        let n = |fx: &Fx| fx.rec.all().iter().filter(|e| **e == AppEvent::HooksUnreachable).count();
+        assert_eq!(n(&fx), 1);
+        // Claude with hooks, but files change and no hook call comes.
+        let fx = marp_fixture();
+        fx.s.open_folder(&fx.root()).unwrap();
+        fx.s.agent_started(false, true);
+        fx.s.files_changed(vec!["l/a/a.md".into()]);
+        fx.rec.wait_for("hooks-unreachable", |e| e.contains(&AppEvent::HooksUnreachable));
+        fx.rec.wait_for("fallback turn end", |e| e.iter().any(|e| matches!(e, AppEvent::TurnEnded(_))));
+        // A hook call in time cancels the alarm.
+        let fx = marp_fixture();
+        fx.s.open_folder(&fx.root()).unwrap();
+        fx.s.agent_started(false, true);
+        fx.s.files_changed(vec!["l/a/a.md".into()]);
+        hook(&fx, HookEvent::ToolUsed { name: "Edit".into(), paths: vec![], ran_shell: false, session_id: None });
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(n(&fx), 0);
+    }
+
+    #[test]
+    fn settings_recent_and_reopen() {
+        let fx = marp_fixture();
+        let root = fx.root();
+        assert!(fx.s.open_folder(&fx.d.path().join("missing")).is_err());
+        assert!(fx.s.set_settings(CourseSettings::default()).is_err());
+        fx.s.open_folder(&root.join("l/a")).unwrap();
+        assert_eq!(fx.s.recent_folders(), [root.join("l/a").to_string_lossy().into_owned()]);
+        assert_eq!(*fx.s.app.root.lock().unwrap(), Some(root.clone()));
+        // The agent's session id (stored by the hook path) survives a settings save.
+        fx.s.app.on_session_id("sess");
+        let s = CourseSettings { build_pdf: Some("echo {deckdir}".into()), ..fx.s.get_settings() };
+        assert_eq!(fx.s.set_settings(s).unwrap(), None);
+        assert_eq!(fx.s.get_settings().build_pdf.as_deref(), Some("echo {deckdir}"));
+        let stored = SettingsStore::load(&fx.d.path().join("settings.json")).course(&root);
+        assert_eq!(stored.session_id.as_deref(), Some("sess"));
+        assert_eq!(stored.build_pdf.as_deref(), Some("echo {deckdir}"));
+        // A kind change reopens: forced PDF in a folder without applications fails.
+        let bad = CourseSettings { kind: Some(CourseKind::Pdf), ..fx.s.get_settings() };
+        assert!(fx.s.set_settings(bad).is_err());
+        let back = CourseSettings { kind: Some(CourseKind::Marp), ..fx.s.get_settings() };
+        let v = fx.s.set_settings(back).unwrap().unwrap();
+        assert_eq!(v.decks.len(), 1);
+        assert!(matches!(fx.rec.all().last(), Some(AppEvent::CourseChanged(_))));
+    }
+
+    #[test]
+    fn slides_rebuild_and_selection_errors() {
+        let fx = marp_fixture();
+        fx.s.open_folder(&fx.root()).unwrap();
+        let slides = fx.s.deck_slides(1).unwrap();
+        assert_eq!(slides.iter().map(|s| (s.number, s.title.as_str())).collect::<Vec<_>>(), [(1, "One"), (2, "Two"), (3, "Three")]);
+        assert!(fx.s.deck_slides(9).is_err());
+        assert!(fx.s.select(Some(9), None).is_err());
+        fx.s.rebuild(1).unwrap();
+        assert!(fx.s.wait_builds(Duration::from_secs(5)));
+        assert_eq!(fx.runs.kinds(), [(1, BuildKind::Pdf), (1, BuildKind::Html)]);
+        // No selection: the context line says so.
+        assert!(fx.s.context().starts_with("M+Code: no deck is open."));
+    }
+
+    #[test]
+    fn paths_for_the_agent() {
+        let root = Path::new("/c/course");
+        assert_eq!(path_for_agent(Platform::Unix, root, Path::new("/c/course/l/a.md")), "l/a.md");
+        assert_eq!(path_for_agent(Platform::Unix, root, Path::new("/elsewhere/a.md")), "/elsewhere/a.md");
+        assert_eq!(
+            path_for_agent(Platform::Windows, Path::new(r"C:\K"), Path::new(r"C:\K\Kurs 1\a.md")),
+            "/mnt/c/K/Kurs 1/a.md"
+        );
+    }
+
+    #[test]
+    fn event_names_and_payloads() {
+        let e = AppEvent::TurnEnded(TurnEnded { changed_decks: vec![1], jump: Some((1, 4)) });
+        assert_eq!(e.name(), "turn-ended");
+        assert_eq!(e.payload(), serde_json::json!({ "changed_decks": [1], "jump": [1, 4] }));
+        let b = AppEvent::BuildStatus(BuildStatus { deck_index: 0, kind: "pdf".into(), state: BuildState::Busy, message: "m".into() });
+        assert_eq!(b.payload(), serde_json::json!({ "deck_index": 0, "kind": "pdf", "state": "busy", "message": "m" }));
+        assert_eq!(AppEvent::FileChanged { deck_index: 2 }.payload(), serde_json::json!({ "deck_index": 2 }));
+        assert_eq!(AppEvent::HooksUnreachable.name(), "hooks-unreachable");
+    }
+}

@@ -1,8 +1,14 @@
 pub mod agent;
+pub mod builds;
+pub mod commands;
 pub mod hook_server;
 pub mod pty;
+pub mod session;
 pub mod state;
+pub mod watch;
 
+use commands::TauriEvents;
+use session::{Session, SessionConfig};
 use state::{AgentSink, AppState};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -50,14 +56,35 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             let config = app.path().app_config_dir()?;
-            app.manage(AppState::new(config.join("settings.json"), &std::env::temp_dir())?);
+            let state = AppState::new(config.join("settings.json"), &std::env::temp_dir())?;
+            let session = Session::new(state.clone(), Arc::new(TauriEvents(app.handle().clone())), SessionConfig::real());
+            session.install();
+            app.manage(state);
+            app.manage(session);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![agent_start, agent_write, agent_resize, agent_stop])
+        .invoke_handler(tauri::generate_handler![
+            agent_start,
+            agent_write,
+            agent_resize,
+            agent_stop,
+            commands::open_folder,
+            commands::recent_folders,
+            commands::get_settings,
+            commands::set_settings,
+            commands::select,
+            commands::deck_slides,
+            commands::rebuild,
+            commands::build_log,
+            commands::copy_context,
+        ])
         .build(tauri::generate_context!())
         .expect("error while building M+Code")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                if let Some(s) = app.try_state::<Arc<Session>>() {
+                    s.shutdown();
+                }
                 if let Some(st) = app.try_state::<Arc<AppState>>() {
                     st.shutdown();
                 }

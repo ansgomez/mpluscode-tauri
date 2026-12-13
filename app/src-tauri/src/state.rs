@@ -11,6 +11,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
+/// Told when an agent starts and when it ends for good (the course session's turn tracking).
+pub trait AgentObserver: Send + Sync + 'static {
+    /// `generic`: a profile without hooks; `hooks`: Claude got the hook settings file.
+    fn agent_started(&self, generic: bool, hooks: bool);
+    fn agent_stopped(&self);
+}
+
 /// Where agent output and exits go (Tauri events in the app, a recorder in tests).
 pub trait AgentSink: Send + Sync + 'static {
     fn output(&self, chunk: String);
@@ -60,7 +67,10 @@ struct AgentRun {
 }
 
 pub struct AppState {
+    /// The open course's root: the agent's working directory.
     pub root: Mutex<Option<PathBuf>>,
+    /// Where the open course's settings are stored (its natural root); `None`: `root`.
+    pub key: Mutex<Option<PathBuf>>,
     pub settings_path: PathBuf,
     /// Serialises load-modify-save of the settings file.
     pub settings_lock: Mutex<()>,
@@ -72,6 +82,8 @@ pub struct AppState {
     pub use_login_path: bool,
     /// Task 8's turn handler; gets every hook event after the session id is stored.
     pub hook_handler: RwLock<Option<Handler>>,
+    /// Task 8's session: agent starts and final exits.
+    pub agent_observer: RwLock<Option<Arc<dyn AgentObserver>>>,
     hook: Mutex<Option<HookRuntime>>,
     agent: Mutex<Option<AgentRun>>,
     generation: Mutex<u64>,
@@ -92,12 +104,14 @@ impl AppState {
         let temp_dir = guard.path().to_path_buf();
         Ok(Arc::new_cyclic(|me| AppState {
             root: Mutex::new(None),
+            key: Mutex::new(None),
             settings_path,
             settings_lock: Mutex::new(()),
             temp_dir,
             shell,
             use_login_path,
             hook_handler: RwLock::new(None),
+            agent_observer: RwLock::new(None),
             hook: Mutex::new(None),
             agent: Mutex::new(None),
             generation: Mutex::new(0),
@@ -106,9 +120,19 @@ impl AppState {
         }))
     }
 
+    /// The settings key of the open course.
+    pub fn settings_key(&self) -> Option<PathBuf> {
+        let key = self.key.lock().unwrap().clone();
+        key.or_else(|| self.root.lock().unwrap().clone())
+    }
+
+    fn observer(&self) -> Option<Arc<dyn AgentObserver>> {
+        self.agent_observer.read().unwrap().clone()
+    }
+
     /// Hook point: a hook payload named the agent's session; stored for the open root.
     pub fn on_session_id(&self, id: &str) {
-        let Some(root) = self.root.lock().unwrap().clone() else { return };
+        let Some(root) = self.settings_key() else { return };
         let _g = self.settings_lock.lock().unwrap();
         if let Err(e) = store_session_id(&self.settings_path, &root, Some(id)) {
             eprintln!("M+Code: cannot store the agent session: {e}");
@@ -141,9 +165,10 @@ impl AppState {
     /// stored session unless `fresh`; a resumed start that fails at once is retried fresh.
     pub fn start_agent(&self, sink: Arc<dyn AgentSink>, cols: u16, rows: u16, fresh: bool) -> Result<(), String> {
         let root = self.root.lock().unwrap().clone().ok_or("No folder is open.")?;
+        let key = self.settings_key().unwrap_or_else(|| root.clone());
         let settings = {
             let _g = self.settings_lock.lock().unwrap();
-            SettingsStore::load(&self.settings_path).course(&root)
+            SettingsStore::load(&self.settings_path).course(&key)
         };
         let platform = agent::host_platform();
         let claude = settings.agent == AgentKind::Claude;
@@ -210,6 +235,10 @@ impl AppState {
         )
         .map_err(|e| format!("Cannot start the agent: {e}"))?;
         *slot = Some(AgentRun { pty, generation, stopped: false });
+        drop(slot);
+        if let Some(o) = self.observer() {
+            o.agent_started(!claude, settings_file.is_some());
+        }
         Ok(())
     }
 
@@ -232,7 +261,7 @@ impl AppState {
         let stopped = run.as_ref().is_none_or(|r| r.stopped);
         drop(run); // closes the pty
         if !stopped && agent::should_retry_fresh(resumed, run_time, code) {
-            if let Some(root) = self.root.lock().unwrap().clone() {
+            if let Some(root) = self.settings_key() {
                 let _g = self.settings_lock.lock().unwrap();
                 let _ = store_session_id(&self.settings_path, &root, None);
             }
@@ -241,6 +270,9 @@ impl AppState {
                 Ok(()) => return,
                 Err(e) => sink.output(format!("\r\nM+Code: {e}\r\n")),
             }
+        }
+        if let Some(o) = self.observer() {
+            o.agent_stopped();
         }
         sink.exit(code);
     }
