@@ -26,7 +26,7 @@ Run `scripts/prepare-sidecar.sh` again after changing `hook/` or the hook protoc
 
 ## Notes
 
-- The HTML viewer is sandboxed, so Marp presenter view, alerts and forms do not work inside the app. Open the built HTML in a browser for those.
+- HTML decks run in a separate deck view (their own webview, laid over the viewer) with no access to the app (no app commands, no plugins). A deck may load its own files and remote images, but cannot fetch data or post forms, and only the course's HTML pages may be shown there; links open in the system browser. Forms and Marp's presenter view (a second window) do not work inside the app. Open the built HTML in a browser for those.
 - Windows: Claude's hooks reach the app from inside WSL over the network. With the default WSL2 NAT networking the app listens on the `vEthernet (WSL…)` adapter as well as on `127.0.0.1`; it starts WSL before the agent and checks the adapter's address at every agent start. Windows Firewall may ask to allow this listener. If hooks still do not arrive (the app shows "Claude's hooks did not answer"), turn on mirrored networking, where WSL reaches the app on `127.0.0.1` directly: add `networkingMode=mirrored` under `[wsl2]` in `%UserProfile%\.wslconfig`, then run `wsl --shutdown`.
 
 ## Releases

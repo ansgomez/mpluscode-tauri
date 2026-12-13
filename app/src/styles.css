@@ -52,10 +52,6 @@ body.dragging {
   user-select: none;
 }
 
-body.dragging iframe {
-  pointer-events: none;
-}
-
 button,
 input,
 select {

@@ -19,7 +19,6 @@ import {
   pageLabel,
   prevDeck,
   prevSlide,
-  slideFromFragment,
   type BuildStatus,
   type DeckView,
   type Shown,
@@ -118,14 +117,6 @@ describe('slide navigation (as Swift SlideNavigation)', () => {
     expect(pageIndex(9, 5)).toBe(4)
     expect(pageIndex(0, 5)).toBe(0)
     expect(pageIndex(3, 0)).toBeNull()
-  })
-  test('slideFromFragment', () => {
-    expect(slideFromFragment('#4', 10)).toBe(4)
-    expect(slideFromFragment('4.2', 10)).toBe(4)
-    expect(slideFromFragment('#40', 10)).toBe(10)
-    expect(slideFromFragment('#x', 10)).toBeNull()
-    expect(slideFromFragment('', 10)).toBeNull()
-    expect(slideFromFragment('#3', 0)).toBeNull()
   })
   test('mostVisiblePage: largest area; ties go to the earlier page, at the end to the later', () => {
     expect(mostVisiblePage([{ index: 0, area: 10 }, { index: 1, area: 50 }])).toBe(1)

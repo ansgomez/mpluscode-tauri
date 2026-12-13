@@ -161,14 +161,6 @@ export function pageIndex(slide: number, pageCount: number): number | null {
   return Math.min(Math.max(slide - 1, 0), pageCount - 1)
 }
 
-/** The slide a Marp fragment names (`#4`, `4`, `#4.2`), clamped; null when none. */
-export function slideFromFragment(fragment: string | null | undefined, slideCount: number): number | null {
-  if (slideCount <= 0 || !fragment) return null
-  const m = /^#?(\d+)/.exec(fragment)
-  if (!m) return null
-  return Math.min(Math.max(parseInt(m[1], 10), 1), slideCount)
-}
-
 /**
  * The page filling most of the view; ties (within 1%) go to the earlier page, except at the
  * end of the document where the later one wins (as Swift SlideNavigation.mostVisiblePage).
@@ -194,8 +186,8 @@ export function cacheBust(url: string, version: number): string {
 
 /** The slide the HTML deck reports through its beacon (`deck-slide`), clamped; null if none. */
 export function beaconSlide(n: number, slideCount: number): number | null {
-  if (!Number.isInteger(n) || n < 1) return null
-  return slideFromFragment(String(n), slideCount)
+  if (!Number.isInteger(n) || n < 1 || slideCount <= 0) return null
+  return Math.min(n, slideCount)
 }
 
 /** Where the deck webview goes: the viewer area in CSS pixels (relative to the main page). */
