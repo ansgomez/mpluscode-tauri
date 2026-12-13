@@ -3,6 +3,7 @@ pub mod builds;
 pub mod commands;
 pub mod hook_server;
 pub mod pty;
+pub mod serve;
 pub mod session;
 pub mod state;
 pub mod watch;
@@ -55,6 +56,22 @@ async fn agent_stop(state: AppStateRef<'_>) -> Result<(), String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        // The viewer's files: only the open course's (see `serve`).
+        .register_asynchronous_uri_scheme_protocol(serve::SCHEME, |ctx, request, responder| {
+            let session = ctx.app_handle().try_state::<Arc<Session>>().map(|s| s.inner().clone());
+            let path = request.uri().path().to_string();
+            std::thread::spawn(move || {
+                let response = match session {
+                    Some(s) => serve::respond(s.served(), &path),
+                    None => tauri::http::Response::builder()
+                        .status(tauri::http::StatusCode::SERVICE_UNAVAILABLE)
+                        .body(Vec::new())
+                        .unwrap_or_default(),
+                };
+                responder.respond(response);
+            });
+        })
         .setup(|app| {
             let config = app.path().app_config_dir()?;
             let state = AppState::new(config.join("settings.json"), &std::env::temp_dir())?;

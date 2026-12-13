@@ -3,6 +3,9 @@ import {
   applyReload,
   cacheBust,
   groupDecks,
+  landing,
+  servePath,
+  slideFromMessage,
   mostVisiblePage,
   nextDeck,
   nextSlide,
@@ -127,5 +130,49 @@ describe('slide navigation (as Swift SlideNavigation)', () => {
   test('cacheBust adds a query', () => {
     expect(cacheBust('asset://x/a.pdf', 5)).toBe('asset://x/a.pdf?v=5')
     expect(cacheBust('http://asset.localhost/a.pdf?x=1', 5)).toBe('http://asset.localhost/a.pdf?x=1&v=5')
+  })
+})
+
+describe('HTML deck messages (mpc-slide)', () => {
+  test('a slide message maps through the fragment, clamped', () => {
+    expect(slideFromMessage({ type: 'mpc-slide', hash: '#4' }, 10)).toBe(4)
+    expect(slideFromMessage({ type: 'mpc-slide', hash: '#4.2' }, 10)).toBe(4)
+    expect(slideFromMessage({ type: 'mpc-slide', hash: '#40' }, 10)).toBe(10)
+  })
+  test('anything else is ignored', () => {
+    expect(slideFromMessage({ type: 'mpc-slide', hash: '' }, 10)).toBeNull()
+    expect(slideFromMessage({ type: 'other', hash: '#2' }, 10)).toBeNull()
+    expect(slideFromMessage({ type: 'mpc-slide', hash: 3 }, 10)).toBeNull()
+    expect(slideFromMessage('mpc-slide', 10)).toBeNull()
+    expect(slideFromMessage(null, 10)).toBeNull()
+    expect(slideFromMessage({ type: 'mpc-slide', hash: '#2' }, 0)).toBeNull()
+  })
+})
+
+describe('landing: where a (re)loaded document opens', () => {
+  test('a jump to page 12 (index 11) lands there once the new document has 12 pages', () => {
+    // The turn added slides: the old document had 10 pages, the new one has 12.
+    expect(landing(9, 11, 12)).toEqual({ page: 11, jumpDone: true })
+  })
+  test('a jump past the end of a document waits (shows the last page)', () => {
+    expect(landing(3, 11, 10)).toEqual({ page: 9, jumpDone: false })
+  })
+  test('without a jump the page is kept, clamped', () => {
+    expect(landing(5, null, 12)).toEqual({ page: 5, jumpDone: true })
+    expect(landing(5, null, 3)).toEqual({ page: 2, jumpDone: true })
+    expect(landing(5, null, 0)).toEqual({ page: 0, jumpDone: true })
+  })
+})
+
+describe('servePath: mpc URL path of a course file', () => {
+  test('relative to the serve root, each segment encoded', () => {
+    expect(servePath('/c/course', '/c/course/l/a/a deck.pdf')).toBe('l/a/a%20deck.pdf')
+    expect(servePath('/c/course/', '/c/course/x#1.html')).toBe('x%231.html')
+    expect(servePath('C:\\Users\\Jörg\\Kurs 1', 'C:\\Users\\Jörg\\Kurs 1\\l\\a.pdf')).toBe('l/a.pdf')
+  })
+  test('null outside the root (also for a sibling with the same prefix)', () => {
+    expect(servePath('/c/course', '/c/other/a.pdf')).toBeNull()
+    expect(servePath('/c/course', '/c/course2/a.pdf')).toBeNull()
+    expect(servePath('/c/course', '/c/course')).toBeNull()
   })
 })

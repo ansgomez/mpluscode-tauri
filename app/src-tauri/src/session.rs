@@ -2,6 +2,7 @@
 //! events the UI gets. No Tauri types: events go through `EventSink`.
 
 use crate::agent;
+use crate::serve::{self, Served};
 use crate::builds::{BuildJob, BuildQueue, BuildRunner, BuildState, ProcessRunner, StatusFn, RETRY_DELAY};
 use crate::state::{AgentObserver, AppState};
 use crate::watch::{relative, Debouncer, Hit, PathsFn, Watcher, WatchMap, POLL_INTERVAL};
@@ -48,6 +49,8 @@ pub struct CourseView {
     pub decks: Vec<DeckView>,
     /// The entry to select first (the application folder that was opened, else 0).
     pub initial_deck: usize,
+    /// The folder the viewer's `mpc` URLs are relative to (`serve::serve_root`).
+    pub serve_root: String,
 }
 
 impl CourseView {
@@ -68,6 +71,7 @@ impl CourseView {
                 })
                 .collect(),
             initial_deck,
+            serve_root: String::new(),
         }
     }
 }
@@ -365,6 +369,8 @@ pub struct Session {
     quiet: Debouncer,
     grace: Debouncer,
     watcher: Mutex<Option<Watcher>>,
+    /// What the `mpc` scheme serves (the open course only).
+    served: Served,
     me: Weak<Session>,
 }
 
@@ -420,6 +426,7 @@ impl Session {
                 unreachable_reported: AtomicBool::new(false),
                 reload_set: Mutex::new(BTreeSet::new()),
                 watcher: Mutex::new(None),
+                served: Served::default(),
                 me: me.clone(),
             }
         })
@@ -430,6 +437,11 @@ impl Session {
         let w = Arc::downgrade(self);
         *self.app.hook_handler.write().unwrap() = Some(Arc::new(move |e| w.upgrade().and_then(|s| s.handle_hook(e))));
         *self.app.agent_observer.write().unwrap() = Some(Arc::new(Observer(Arc::downgrade(self))));
+    }
+
+    /// The files the viewer may load.
+    pub fn served(&self) -> &Served {
+        &self.served
     }
 
     fn st(&self) -> MutexGuard<'_, State> {
@@ -470,7 +482,11 @@ impl Session {
         } else {
             0
         };
-        let view = CourseView::of(&course, initial);
+        let mut view = CourseView::of(&course, initial);
+        // Only this course's files are served from now on (the old root is dropped).
+        let serve = serve::serve_root(&course.root, &folder, serve::home_dir().as_deref());
+        self.served.set(Some(&serve));
+        view.serve_root = serve.to_string_lossy().into_owned();
         let switching = {
             let st = self.st();
             st.key.as_deref() != Some(&key) || st.course.as_ref().map(|c| &c.root) != Some(&course.root)
@@ -827,7 +843,8 @@ impl Session {
         }
         let open_pdf = open.and_then(|i| course.decks.get(i)).map(|d| d.pdf());
         let new_open = open.map(|_| open_pdf.and_then(|p| fresh.decks.iter().position(|d| d.pdf() == p)).unwrap_or(0));
-        let view = CourseView::of(&fresh, new_open.unwrap_or(0));
+        let mut view = CourseView::of(&fresh, new_open.unwrap_or(0));
+        view.serve_root = self.served.root().unwrap_or_else(|| fresh.root.clone()).to_string_lossy().into_owned();
         {
             let mut st = self.st();
             st.map = WatchMap::new(&fresh, new_open);
@@ -1153,6 +1170,23 @@ mod tests {
     fn hook(fx: &Fx, e: HookEvent) -> Option<String> {
         // Through AppState, as the hook server calls it.
         fx.s.app.handle_hook(e)
+    }
+
+    #[test]
+    fn serves_only_the_open_course() {
+        let fx = marp_fixture();
+        let root = fx.root();
+        let view = fx.s.open_folder(&root).unwrap();
+        assert_eq!(view.serve_root, root.to_string_lossy());
+        assert!(fx.s.served().resolve("/l/a/a.pdf").is_ok());
+        // Another course: the first one is no longer served.
+        let other = fx.d.path().join("other");
+        put(&other.join("AGENTS.md"), "rules");
+        put(&other.join("x/x.md"), DECK);
+        let view = fx.s.open_folder(&other).unwrap();
+        assert_eq!(view.serve_root, other.to_string_lossy());
+        assert_eq!(fx.s.served().resolve("/l/a/a.pdf"), Err(tauri::http::StatusCode::NOT_FOUND));
+        assert!(fx.s.served().resolve("/x/x.md").is_ok());
     }
 
     #[test]

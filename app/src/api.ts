@@ -3,7 +3,8 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { open } from '@tauri-apps/plugin-dialog'
-import type { BuildStatus, CourseSettings, CourseView, SlideView, TurnEnded } from './state'
+import { writeText } from '@tauri-apps/plugin-clipboard-manager'
+import { servePath, type BuildStatus, type CourseSettings, type CourseView, type SlideView, type TurnEnded } from './state'
 
 // Command arguments are camelCase on this side (Tauri maps them to the Rust snake_case names).
 
@@ -31,8 +32,19 @@ export async function pickFolder(): Promise<string | null> {
   return typeof r === 'string' ? r : null
 }
 
-/** URL of a course file for the viewer (asset protocol). */
-export const fileUrl = (path: string) => convertFileSrc(path)
+/**
+ * The `mpc` URL of a course file (served by the backend from below `serveRoot` only); null
+ * outside it. Root-relative paths keep the deck's relative links (`../../toolkit/…`) working.
+ * `convertFileSrc` gives the scheme's base in each platform's form (`mpc://localhost/`, or
+ * `http://mpc.localhost/` on Windows).
+ */
+export function fileUrl(serveRoot: string, path: string): string | null {
+  const rel = servePath(serveRoot, path)
+  return rel === null ? null : convertFileSrc('', 'mpc') + rel
+}
+
+/** Puts `text` on the clipboard (through the backend: no user-activation limits). */
+export const copyText = (text: string) => writeText(text)
 
 export interface Events {
   agentOutput: (chunk: string) => void

@@ -2,8 +2,7 @@ import * as pdfjs from 'pdfjs-dist'
 import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
-import { fileUrl } from './api'
-import { applyReload, cacheBust, mostVisiblePage, type LoadResult, type Shown } from './state'
+import { applyReload, cacheBust, landing, mostVisiblePage, type LoadResult, type Shown } from './state'
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
 
@@ -14,10 +13,11 @@ interface Doc {
 }
 
 /** Loads the whole file first: a truncated file (being rewritten) fails here, not mid-render. */
-async function load(path: string, version: number): Promise<LoadResult<Doc>> {
+async function load(url: string | null, version: number): Promise<LoadResult<Doc>> {
+  if (url === null) return { ok: false, error: 'the file is outside the course folder' }
   let pdf: PDFDocumentProxy | null = null
   try {
-    const res = await fetch(cacheBust(fileUrl(path), version), { cache: 'no-store' })
+    const res = await fetch(cacheBust(url, version), { cache: 'no-store' })
     if (!res.ok) return { ok: false, error: res.status === 404 ? 'not built' : `HTTP ${res.status}` }
     const data = new Uint8Array(await res.arrayBuffer())
     if (data.length === 0) return { ok: false, error: 'empty file' }
@@ -35,9 +35,10 @@ async function load(path: string, version: number): Promise<LoadResult<Doc>> {
 }
 
 /** The page count of a PDF, or null when it cannot be read (sidebar of PDF projects). */
-export async function pageCountOf(path: string, version: number): Promise<number | null> {
+export async function pageCountOf(url: string | null, version: number): Promise<number | null> {
+  if (url === null) return null
   try {
-    const res = await fetch(cacheBust(fileUrl(path), version), { cache: 'no-store' })
+    const res = await fetch(cacheBust(url, version), { cache: 'no-store' })
     if (!res.ok) return null
     const pdf = await pdfjs.getDocument({ data: new Uint8Array(await res.arrayBuffer()) }).promise
     const n = pdf.numPages
@@ -54,19 +55,20 @@ export interface Jump {
 }
 
 interface Props {
-  path: string
+  /** The PDF's `mpc` URL (null: not servable). */
+  url: string | null
   version: number
   jump: Jump | null
   onPage: (index: number) => void
   onPageCount: (count: number | null) => void
 }
 
-type State = Shown<Doc> & { error: string | null; path: string | null }
+type State = Shown<Doc> & { error: string | null; url: string | null }
 
 /** A PDF in a continuous scroll at fit-to-width; pages render when they come near the view. */
-export function PdfView({ path, version, jump, onPage, onPageCount }: Props) {
+export function PdfView({ url, version, jump, onPage, onPageCount }: Props) {
   const scroller = useRef<HTMLDivElement>(null)
-  const [state, setState] = useState<State>({ doc: null, pageCount: 0, page: 0, error: null, path: null })
+  const [state, setState] = useState<State>({ doc: null, pageCount: 0, page: 0, error: null, url: null })
   const [width, setWidth] = useState(0)
   const current = useRef(0)
   const scrollTo = useRef<number | null>(null)
@@ -74,6 +76,8 @@ export function PdfView({ path, version, jump, onPage, onPageCount }: Props) {
   jumpRef.current = jump
   /** The last jump acted on (a reload must not repeat it). */
   const handled = useRef<number | null>(null)
+  /** A load is in flight: a jump waits for it (the new document may have more pages). */
+  const loading = useRef(false)
   const cb = useRef({ onPage, onPageCount })
   cb.current = { onPage, onPageCount }
   const stateRef = useRef(state)
@@ -82,29 +86,36 @@ export function PdfView({ path, version, jump, onPage, onPageCount }: Props) {
   // (Re)load: the shown document is replaced only by a document that loaded.
   useEffect(() => {
     let cancelled = false
-    load(path, version).then((r) => {
+    loading.current = true
+    load(url, version).then((r) => {
       if (cancelled) {
         if (r.ok) void r.doc.pdf.loadingTask.destroy()
         return
       }
+      loading.current = false
       const prev = stateRef.current
-      const same = prev.path === path
-      const base: Shown<Doc> = same
-        ? { doc: prev.doc, pageCount: prev.pageCount, page: current.current }
-        : { doc: null, pageCount: 0, page: jumpRef.current?.page ?? 0 }
-      if (!same) handled.current = jumpRef.current?.seq ?? null
+      const same = prev.url === url
+      const j = jumpRef.current
+      // Another file opens at the jump; a reload at a jump still pending, else where it was.
+      const pending = j && (!same || j.seq !== handled.current) ? j.page : null
+      const base: Shown<Doc> = same ? { doc: prev.doc, pageCount: prev.pageCount, page: current.current } : { doc: null, pageCount: 0, page: 0 }
+      if (r.ok) {
+        const l = landing(base.page, pending, r.pageCount)
+        base.page = l.page
+        if (j && pending !== null && l.jumpDone) handled.current = j.seq
+      }
       const next = applyReload(base, r)
       if (r.ok && prev.doc && prev.doc !== r.doc) void prev.doc.pdf.loadingTask.destroy()
       if (!same && prev.doc && !r.ok) void prev.doc.pdf.loadingTask.destroy()
       current.current = next.page
       scrollTo.current = next.doc ? next.page : null
-      setState({ ...next, path: r.ok || same ? path : null })
+      setState({ ...next, url: r.ok || same ? url : null })
       cb.current.onPageCount(next.doc ? next.pageCount : null)
     })
     return () => {
       cancelled = true
     }
-  }, [path, version])
+  }, [url, version])
 
   useEffect(() => () => void stateRef.current.doc?.pdf.loadingTask.destroy(), [])
 
@@ -139,15 +150,15 @@ export function PdfView({ path, version, jump, onPage, onPageCount }: Props) {
     scrollTo.current = null
   })
 
-  // Jumps to a selected slide.
+  // Jumps to a selected slide; a jump past the end waits for the reloaded document.
   useEffect(() => {
-    if (!jump || jump.seq === handled.current || !state.doc || state.path !== path) return
-    handled.current = jump.seq
-    const i = Math.min(Math.max(jump.page, 0), state.pageCount - 1)
-    const el = pageEl(i)
+    if (!jump || jump.seq === handled.current || !state.doc || state.url !== url || loading.current) return
+    const l = landing(current.current, jump.page, state.pageCount)
+    if (l.jumpDone) handled.current = jump.seq
+    const el = pageEl(l.page)
     if (el && scroller.current) scroller.current.scrollTop = el.offsetTop - 8
-    current.current = i
-  }, [jump, state.doc, state.path, state.pageCount, path])
+    current.current = l.page
+  }, [jump, state.doc, state.url, state.pageCount, url])
 
   const onScroll = useCallback(() => {
     const s = scroller.current

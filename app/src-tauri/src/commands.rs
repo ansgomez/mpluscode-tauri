@@ -4,7 +4,7 @@ use crate::session::{AppEvent, CourseView, EventSink, Session, SlideView};
 use mpluscode_core::CourseSettings;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, State};
 
 /// Sends session events to the window.
 pub struct TauriEvents(pub AppHandle);
@@ -23,19 +23,9 @@ async fn blocking<T: Send + 'static>(s: &SessionRef<'_>, f: impl FnOnce(&Session
     tauri::async_runtime::spawn_blocking(move || f(&s)).await.map_err(|e| e.to_string())
 }
 
-/// Lets the viewer load the course's files (PDF, HTML and what the HTML links to) through
-/// the asset protocol.
-fn allow_root(app: &AppHandle, view: &CourseView) {
-    if let Err(e) = app.asset_protocol_scope().allow_directory(&view.root, true) {
-        eprintln!("M+Code: cannot allow the viewer to read the course: {e}");
-    }
-}
-
 #[tauri::command]
-pub async fn open_folder(app: AppHandle, session: SessionRef<'_>, path: String) -> Result<CourseView, String> {
-    let view = blocking(&session, move |s| s.open_folder(&PathBuf::from(path))).await??;
-    allow_root(&app, &view);
-    Ok(view)
+pub async fn open_folder(session: SessionRef<'_>, path: String) -> Result<CourseView, String> {
+    blocking(&session, move |s| s.open_folder(&PathBuf::from(path))).await?
 }
 
 #[tauri::command]
@@ -49,11 +39,8 @@ pub async fn get_settings(session: SessionRef<'_>) -> Result<CourseSettings, Str
 }
 
 #[tauri::command]
-pub async fn set_settings(app: AppHandle, session: SessionRef<'_>, settings: CourseSettings) -> Result<(), String> {
-    if let Some(view) = blocking(&session, move |s| s.set_settings(settings)).await?? {
-        allow_root(&app, &view);
-    }
-    Ok(())
+pub async fn set_settings(session: SessionRef<'_>, settings: CourseSettings) -> Result<(), String> {
+    blocking(&session, move |s| s.set_settings(settings).map(|_| ())).await?
 }
 
 #[tauri::command]

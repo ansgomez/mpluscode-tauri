@@ -17,6 +17,8 @@ export interface CourseView {
   kind: CourseKind
   decks: DeckView[]
   initial_deck: number
+  /** The folder the viewer's `mpc` URLs are relative to. */
+  serve_root: string
 }
 
 export interface SlideView {
@@ -188,4 +190,35 @@ export function mostVisiblePage(visible: { index: number; area: number }[], atEn
 /** `url` with a cache-busting `v` query parameter. */
 export function cacheBust(url: string, version: number): string {
   return `${url}${url.includes('?') ? '&' : '?'}v=${version}`
+}
+
+/** The slide an HTML deck reports (`{type: "mpc-slide", hash}` from the served page's script). */
+export function slideFromMessage(data: unknown, slideCount: number): number | null {
+  if (typeof data !== 'object' || data === null) return null
+  const m = data as { type?: unknown; hash?: unknown }
+  if (m.type !== 'mpc-slide' || typeof m.hash !== 'string') return null
+  return slideFromFragment(m.hash, slideCount)
+}
+
+/**
+ * The page a (re)loaded document of `pageCount` pages opens at: the pending jump if there is one,
+ * else the current page, clamped. A jump past the end shows the last page and stays pending
+ * (`jumpDone` false): the agent's turn added slides whose PDF is not rebuilt yet.
+ */
+export function landing(page: number, jump: number | null, pageCount: number): { page: number; jumpDone: boolean } {
+  const clamp = (p: number) => (pageCount > 0 ? Math.min(Math.max(p, 0), pageCount - 1) : 0)
+  if (jump === null) return { page: clamp(page), jumpDone: true }
+  return { page: clamp(jump), jumpDone: jump < pageCount }
+}
+
+/** The `mpc` URL path of `path` (below the serve root, segments encoded); null outside it. */
+export function servePath(root: string, path: string): string | null {
+  const split = (p: string) => p.split(/[\\/]+/).filter((s) => s !== '')
+  const r = split(root)
+  const p = split(path)
+  if (p.length <= r.length || r.some((s, i) => s !== p[i])) return null
+  return p
+    .slice(r.length)
+    .map((s) => encodeURIComponent(s))
+    .join('/')
 }

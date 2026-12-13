@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
-import { api, pickFolder, subscribe } from './api'
+import { api, copyText, fileUrl, pickFolder, subscribe } from './api'
 import { BuildLog } from './BuildLog'
 import { pageCountOf, type Jump } from './PdfView'
 import { SettingsDialog } from './SettingsDialog'
@@ -67,7 +67,7 @@ export default function App() {
   const countPages = useCallback(async (view: CourseView) => {
     if (view.kind !== 'pdf') return
     for (const d of view.decks) {
-      const n = await pageCountOf(d.pdf, Date.now())
+      const n = await pageCountOf(fileUrl(view.serve_root, d.pdf), Date.now())
       if (live.current.course !== view) return
       setPageCounts((old) => ({ ...old, [d.pdf]: n }))
     }
@@ -162,7 +162,7 @@ export default function App() {
         bump([d.pdf, d.html])
         if (live.current.course?.kind === 'pdf') {
           const view = live.current.course
-          void pageCountOf(d.pdf, Date.now()).then((n) => live.current.course === view && setPageCounts((o) => ({ ...o, [d.pdf]: n })))
+          void pageCountOf(fileUrl(view!.serve_root, d.pdf), Date.now()).then((n) => live.current.course === view && setPageCounts((o) => ({ ...o, [d.pdf]: n })))
         }
       },
       turnEnded: (t) => {
@@ -216,7 +216,7 @@ export default function App() {
 
   const copyContext = async () => {
     try {
-      await navigator.clipboard.writeText(await api.copyContext())
+      await copyText(await api.copyContext())
       setNotice('Context copied. Paste it into the agent with your prompt.')
     } catch (e) {
       setNotice(`Could not copy the context: ${String(e)}`)
@@ -232,6 +232,12 @@ export default function App() {
     if (deck === null) return
     const n = pdfProject ? index + 1 : deckSlides.length > 0 ? Math.min(index + 1, deckSlides.length) : index + 1
     if (n === slide) return
+    setSlide(n)
+    api.select(deck, n).catch(() => {})
+  }
+
+  const onHtmlSlide = (n: number) => {
+    if (deck === null || n === slide) return
     setSlide(n)
     api.select(deck, n).catch(() => {})
   }
@@ -317,9 +323,11 @@ export default function App() {
               slide={slide}
               slideCount={slideCount}
               version={(p) => versions[p] ?? BASE_VERSION}
+              url={(p) => fileUrl(course!.serve_root, p)}
               jump={jump}
               build={deck !== null ? builds[deck] : undefined}
               onPage={onPage}
+              onHtmlSlide={onHtmlSlide}
               onPageCount={onPageCount}
               onRebuild={() => deck !== null && api.rebuild(deck).catch((e) => setNotice(String(e)))}
               onLog={() => setShowLog((v) => !v)}
