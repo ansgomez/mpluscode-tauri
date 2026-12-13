@@ -4,9 +4,9 @@
 use crate::agent;
 use crate::hook_server::{bind_addrs, Handler, HookServer};
 use crate::pty::{Pty, PtySpec};
-use mpluscode_core::{AgentKind, HookEvent, Platform, SettingsStore};
+use mpluscode_core::{effective_distro, AgentKind, HookEvent, Platform, SettingsStore};
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
@@ -59,7 +59,11 @@ struct HookRuntime {
     server: HookServer,
     addr: SocketAddr,
     token: String,
+    /// The addresses it was asked to listen on.
+    wanted: Vec<IpAddr>,
 }
+
+type BindSource = Arc<dyn Fn() -> Vec<IpAddr> + Send + Sync>;
 
 struct AgentRun {
     pty: Pty,
@@ -87,11 +91,16 @@ pub struct AppState {
     /// Task 8's session: agent starts and final exits.
     pub agent_observer: RwLock<Option<Arc<dyn AgentObserver>>>,
     hook: Mutex<Option<HookRuntime>>,
+    /// The addresses the hook server should listen on (`bind_addrs`; replaced in tests).
+    bind_source: Mutex<BindSource>,
     agent: Mutex<Option<AgentRun>>,
     generation: Mutex<u64>,
     me: Weak<AppState>,
     /// Removes `temp_dir` when dropped.
     temp_guard: Mutex<Option<tempfile::TempDir>>,
+    /// Tests: a pause between the spawn and the start notice (widens the early-exit race).
+    #[cfg(test)]
+    notify_delay: Mutex<Duration>,
 }
 
 impl AppState {
@@ -115,10 +124,13 @@ impl AppState {
             hook_handler: RwLock::new(None),
             agent_observer: RwLock::new(None),
             hook: Mutex::new(None),
+            bind_source: Mutex::new(Arc::new(bind_addrs)),
             agent: Mutex::new(None),
             generation: Mutex::new(0),
             me: me.clone(),
             temp_guard: Mutex::new(Some(guard)),
+            #[cfg(test)]
+            notify_delay: Mutex::new(Duration::ZERO),
         }))
     }
 
@@ -157,18 +169,27 @@ impl AppState {
         h.and_then(|h| h(e))
     }
 
-    /// The running hook server's address and token (started on first use).
+    /// The running hook server's address and token (started on first use). The addresses
+    /// are checked again on every call (each agent start): on Windows the WSL adapter appears
+    /// when the WSL VM starts and changes its address after `wsl --shutdown` or a reboot. When
+    /// they changed the server is replaced (new port and token; the agent gets both anew).
     fn ensure_hook_server(&self) -> io::Result<(SocketAddr, String)> {
+        let wanted = (self.bind_source.lock().unwrap())();
         let mut g = self.hook.lock().unwrap();
         if let Some(h) = g.as_ref() {
-            return Ok((h.addr, h.token.clone()));
+            if h.wanted == wanted {
+                return Ok((h.addr, h.token.clone()));
+            }
+        }
+        if let Some(old) = g.take() {
+            old.server.stop();
         }
         let token = agent::new_token();
         let me = self.me.clone();
         let me2 = self.me.clone();
         let (server, addr) = HookServer::start_observed(
             token.clone(),
-            bind_addrs(),
+            wanted.clone(),
             move |event| {
                 if let Some(st) = me2.upgrade() {
                     st.hook_request(event);
@@ -176,7 +197,7 @@ impl AppState {
             },
             move |e| me.upgrade().and_then(|st| st.handle_hook(e)),
         )?;
-        *g = Some(HookRuntime { server, addr, token: token.clone() });
+        *g = Some(HookRuntime { server, addr, token: token.clone(), wanted });
         Ok((addr, token))
     }
 
@@ -194,6 +215,10 @@ impl AppState {
         let mut hook = None;
         let mut settings_file = None;
         if claude {
+            if platform == Platform::Windows {
+                // The WSL adapter exists only while the WSL VM runs: start it before binding.
+                agent::wake_wsl(effective_distro(settings.wsl_distro.as_deref(), &root).as_deref());
+            }
             let (addr, token) = self.ensure_hook_server().map_err(|e| format!("Hook server: {e}"))?;
             hook = Some((addr, token));
             match agent::hook_command(platform) {
@@ -237,7 +262,8 @@ impl AppState {
         let out_me = self.me.clone();
         let out_sink = sink.clone();
         let spec = PtySpec { program, args, cwd, env, cols, rows };
-        // Held until the run is stored: a child that exits at once is handled after that.
+        // Held until the run is stored and announced: a child that exits at once is handled
+        // after that.
         let mut slot = self.agent.lock().unwrap();
         let pty = Pty::spawn(
             spec,
@@ -254,10 +280,14 @@ impl AppState {
         )
         .map_err(|e| format!("Cannot start the agent: {e}"))?;
         *slot = Some(AgentRun { pty, generation, stopped: false });
-        drop(slot);
+        #[cfg(test)]
+        std::thread::sleep(*self.notify_delay.lock().unwrap());
+        // Still under the slot: an agent that exits at once (`claude` missing: exit 127) is
+        // reported stopped only after this, never started after its exit.
         if let Some(o) = self.observer() {
             o.agent_started(!claude, settings_file.is_some());
         }
+        drop(slot);
         Ok(())
     }
 
@@ -368,6 +398,38 @@ mod tests {
         assert_eq!(SettingsStore::load(&sp).course(Path::new("/a")).session_id, None);
     }
 
+    /// Windows: the WSL adapter appears when the WSL VM starts and changes its address after
+    /// `wsl --shutdown`; each agent start must listen where the agent can reach the app.
+    #[test]
+    fn hook_server_rebinds_when_the_addresses_change() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        let d = tempfile::tempdir().unwrap();
+        let st = AppState::new(d.path().join("s.json"), d.path()).unwrap();
+        let addrs = Arc::new(Mutex::new(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]));
+        let a2 = addrs.clone();
+        *st.bind_source.lock().unwrap() = Arc::new(move || a2.lock().unwrap().clone());
+        let first = st.ensure_hook_server().unwrap();
+        // Unchanged: the same server (address and token).
+        assert_eq!(st.ensure_hook_server().unwrap(), first);
+        // The WSL adapter came up: a new server.
+        addrs.lock().unwrap().push(IpAddr::V6(Ipv6Addr::LOCALHOST));
+        let second = st.ensure_hook_server().unwrap();
+        assert_ne!(second.1, first.1, "not rebound");
+        assert_eq!(st.ensure_hook_server().unwrap(), second);
+        // The old server no longer answers.
+        std::thread::sleep(Duration::from_millis(100));
+        if let Ok(mut s) = std::net::TcpStream::connect_timeout(&first.0, Duration::from_millis(500)) {
+            use std::io::{Read, Write};
+            s.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let req = mpluscode_core::HookRequest { event: "Stop".into(), payload: serde_json::json!({}) };
+            let _ = s.write_all(&mpluscode_core::encode_request(&first.1, &req).unwrap());
+            let mut out = Vec::new();
+            let _ = s.read_to_end(&mut out);
+            assert!(out.is_empty());
+        }
+        st.shutdown();
+    }
+
     #[test]
     fn hook_event_stores_session_and_forwards() {
         let d = tempfile::tempdir().unwrap();
@@ -476,6 +538,33 @@ mod tests {
             assert!(out.contains("got:hey"), "{out}");
             assert_eq!(rec.exits.lock().unwrap().len(), 1);
             assert!(st.write_agent(b"x").is_err());
+        }
+
+        #[derive(Default)]
+        struct Calls(Mutex<Vec<&'static str>>);
+        impl AgentObserver for Calls {
+            fn agent_started(&self, _generic: bool, _hooks: bool) {
+                self.0.lock().unwrap().push("started");
+            }
+            fn agent_stopped(&self) {
+                self.0.lock().unwrap().push("stopped");
+            }
+        }
+
+        /// `claude` missing in WSL exits at once (127): its exit must be reported after its
+        /// start, so the session does not think it runs (and arm the hooks grace timer).
+        #[test]
+        fn agent_that_exits_at_once_is_reported_started_then_stopped() {
+            let (_d, st) = state("sh -c 'exit 127' x", None);
+            let calls = Arc::new(Calls::default());
+            *st.agent_observer.write().unwrap() = Some(calls.clone());
+            *st.notify_delay.lock().unwrap() = Duration::from_millis(500);
+            let rec = Arc::new(Rec::default());
+            st.start_agent(rec.clone(), 80, 24, true).unwrap();
+            wait_exits(&rec, 1);
+            std::thread::sleep(Duration::from_millis(200));
+            assert_eq!(*rec.exits.lock().unwrap(), vec![Some(127)]);
+            assert_eq!(*calls.0.lock().unwrap(), ["started", "stopped"]);
         }
 
         #[test]

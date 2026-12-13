@@ -1,7 +1,10 @@
 import { describe, expect, test } from 'vitest'
 import {
   applyReload,
+  buildStatusText,
   cacheBust,
+  HOOKS_UNREACHABLE_NOTICE,
+  noticeAfterHooksReachable,
   groupDecks,
   landing,
   servePath,
@@ -14,6 +17,7 @@ import {
   prevDeck,
   prevSlide,
   slideFromFragment,
+  type BuildStatus,
   type DeckView,
   type Shown,
 } from './state'
@@ -174,5 +178,32 @@ describe('servePath: mpc URL path of a course file', () => {
     expect(servePath('/c/course', '/c/other/a.pdf')).toBeNull()
     expect(servePath('/c/course', '/c/course2/a.pdf')).toBeNull()
     expect(servePath('/c/course', '/c/course')).toBeNull()
+  })
+})
+
+describe('build status line', () => {
+  const b = (state: BuildStatus['state'], message = ''): BuildStatus => ({ deck_index: 0, kind: 'pdf', state, message })
+  test('a failure names the missing command once, without repeating "build failed"', () => {
+    const msg = 'build failed (exit 127): command not found — install it (inside WSL on Windows) or set the command in Settings'
+    expect(buildStatusText(b('failed', msg))).toBe(
+      'PDF build failed (exit 127): command not found — install it (inside WSL on Windows) or set the command in Settings',
+    )
+    expect(buildStatusText(b('failed', 'cancelled'))).toBe('PDF build failed: cancelled')
+    expect(buildStatusText(b('failed'))).toBe('PDF build failed')
+  })
+  test('other states', () => {
+    expect(buildStatusText(undefined)).toBe('')
+    expect(buildStatusText(b('queued'))).toBe('PDF build queued')
+    expect(buildStatusText(b('running'))).toBe('Building PDF…')
+    expect(buildStatusText(b('busy'))).toBe('Machine busy, retrying…')
+    expect(buildStatusText(b('ok'))).toBe('PDF built')
+  })
+})
+
+describe('hooks notice', () => {
+  test('hooks-reachable clears the hooks-unreachable notice only', () => {
+    expect(noticeAfterHooksReachable(HOOKS_UNREACHABLE_NOTICE)).toBeNull()
+    expect(noticeAfterHooksReachable('Context copied.')).toBe('Context copied.')
+    expect(noticeAfterHooksReachable(null)).toBeNull()
   })
 })

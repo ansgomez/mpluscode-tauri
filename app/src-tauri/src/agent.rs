@@ -78,6 +78,34 @@ pub fn launch_program(platform: Platform, command: &str, root: &Path, distro: Op
     }
 }
 
+/// Windows: starts the WSL VM (`wsl.exe -e true`, at most 20 s), so that its network adapter
+/// exists when the hook server binds. Elsewhere: nothing.
+pub fn wake_wsl(distro: Option<&str>) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let mut c = Command::new("wsl.exe");
+        if let Some(d) = distro.filter(|d| !d.is_empty()) {
+            c.args(["-d", d]);
+        }
+        c.args(["-e", "true"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let Ok(mut child) = c.spawn() else { return };
+        let start = std::time::Instant::now();
+        while matches!(child.try_wait(), Ok(None)) {
+            if start.elapsed() > Duration::from_secs(20) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = distro;
+}
+
 /// The agent's environment: `base` with the hook address and token (and on Windows `WSLENV`
 /// so they reach WSL), the user's PATH on Unix, and the terminal type.
 pub fn agent_env(

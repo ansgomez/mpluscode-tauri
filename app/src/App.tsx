@@ -8,7 +8,9 @@ import { Terminal, type AgentRequest } from './Terminal'
 import { Viewer, type Mode } from './Viewer'
 import {
   groupDecks,
+  HOOKS_UNREACHABLE_NOTICE,
   nextDeck,
+  noticeAfterHooksReachable,
   nextSlide,
   prevDeck,
   prevSlide,
@@ -179,8 +181,9 @@ export default function App() {
         setBuilds((old) => ({ ...old, [b.deck_index]: b }))
         if (b.state === 'ok' || b.state === 'failed') setLogVersion((v) => v + 1)
       },
-      hooksUnreachable: () =>
-        setNotice("Claude's hooks did not answer. M+Code now ends a turn after 3 s without file changes."),
+      hooksUnreachable: () => setNotice(HOOKS_UNREACHABLE_NOTICE),
+      // A false alarm (a trust or login prompt kept the first hook away): the notice goes.
+      hooksReachable: () => setNotice(noticeAfterHooksReachable),
     })
   }, [install, bump, countPages, loadSlides, select])
 

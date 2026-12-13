@@ -54,6 +54,7 @@ export interface Events {
   courseChanged: (c: CourseView) => void
   buildStatus: (b: BuildStatus) => void
   hooksUnreachable: () => void
+  hooksReachable: () => void
 }
 
 /** Subscribes to the given events; the returned function unsubscribes. */
@@ -69,5 +70,6 @@ export function subscribe(h: Partial<Events>): () => void {
   on('course-changed', h.courseChanged)
   on('build-status', h.buildStatus)
   on<null>('hooks-unreachable', h.hooksUnreachable && (() => h.hooksUnreachable!()))
+  on<null>('hooks-reachable', h.hooksReachable && (() => h.hooksReachable!()))
   return () => pending.forEach((p) => p.then((u) => u()))
 }

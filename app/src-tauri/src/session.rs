@@ -105,6 +105,8 @@ pub enum AppEvent {
     CourseChanged(CourseView),
     BuildStatus(BuildStatus),
     HooksUnreachable,
+    /// Hooks arrived after `HooksUnreachable` was reported: the notice was a false alarm.
+    HooksReachable,
 }
 
 impl AppEvent {
@@ -115,6 +117,7 @@ impl AppEvent {
             AppEvent::CourseChanged(_) => "course-changed",
             AppEvent::BuildStatus(_) => "build-status",
             AppEvent::HooksUnreachable => "hooks-unreachable",
+            AppEvent::HooksReachable => "hooks-reachable",
         }
     }
 
@@ -124,7 +127,7 @@ impl AppEvent {
             AppEvent::FileChanged { deck_index } => Ok(serde_json::json!({ "deck_index": deck_index })),
             AppEvent::CourseChanged(c) => serde_json::to_value(c),
             AppEvent::BuildStatus(b) => serde_json::to_value(b),
-            AppEvent::HooksUnreachable => Ok(Value::Null),
+            AppEvent::HooksUnreachable | AppEvent::HooksReachable => Ok(Value::Null),
         }
         .unwrap_or(Value::Null)
     }
@@ -362,7 +365,7 @@ pub struct Session {
     turn: Mutex<TurnSlot>,
     /// Watched changes since the open watch turn began.
     pending: AtomicBool,
-    /// The hook grace timer runs.
+    /// `HooksUnreachable` was emitted and not yet retracted by `HooksReachable`.
     unreachable_reported: AtomicBool,
     reload_set: Mutex<BTreeSet<(u64, usize)>>,
     reload: Debouncer,
@@ -731,6 +734,11 @@ impl Session {
             std::mem::replace(&mut st.fallback, false)
         };
         self.grace.cancel();
+        if self.unreachable_reported.swap(false, Ordering::SeqCst) {
+            // The notice was a false alarm (a trust or login prompt delayed the first hook);
+            // a later real failure is reported again.
+            self.emit(AppEvent::HooksReachable);
+        }
         if was_fallback {
             // Hooks work after all: the open watch turn ends at the next prompt or stop.
             self.quiet.cancel();
@@ -1415,6 +1423,26 @@ mod tests {
         assert_eq!(unreachable_count(&fx), 0);
     }
 
+    /// A trust or login prompt kept `SessionStart` away past the window: the notice was a
+    /// false alarm. When hooks arrive the UI is told (`hooks-reachable`), and a later real
+    /// failure is reported again.
+    #[test]
+    fn hooks_arriving_after_the_notice_retract_it_and_rearm_the_report() {
+        let fx = marp_fixture_with(|c| c.hook_grace = Duration::from_millis(100));
+        fx.s.open_folder(&fx.root()).unwrap();
+        fx.s.agent_started(false, true);
+        fx.rec.wait_for("hooks-unreachable", |e| e.contains(&AppEvent::HooksUnreachable));
+        fx.s.app.hook_request("SessionStart");
+        let reachable = |e: &[AppEvent]| e.iter().filter(|e| e.name() == "hooks-reachable").count();
+        fx.rec.wait_for("hooks-reachable", |e| reachable(e) == 1);
+        // More hook requests do not repeat it.
+        fx.s.app.hook_request("Stop");
+        assert_eq!(reachable(&fx.rec.all()), 1);
+        // The next run's hooks really fail: reported again.
+        fx.s.agent_started(false, true);
+        fx.rec.wait_for("second hooks-unreachable", |e| e.iter().filter(|e| **e == AppEvent::HooksUnreachable).count() == 2);
+    }
+
     #[test]
     fn prompt_reply_meets_its_deadline_despite_slow_scans() {
         let deadline = Duration::from_millis(200);
@@ -1500,5 +1528,7 @@ mod tests {
         assert_eq!(b.payload(), serde_json::json!({ "deck_index": 0, "kind": "pdf", "state": "busy", "message": "m" }));
         assert_eq!(AppEvent::FileChanged { deck_index: 2 }.payload(), serde_json::json!({ "deck_index": 2 }));
         assert_eq!(AppEvent::HooksUnreachable.name(), "hooks-unreachable");
+        assert_eq!(AppEvent::HooksReachable.name(), "hooks-reachable");
+        assert_eq!(AppEvent::HooksReachable.payload(), Value::Null);
     }
 }

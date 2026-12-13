@@ -1,6 +1,6 @@
 import { HtmlView } from './HtmlView'
 import { PdfView, type Jump } from './PdfView'
-import type { BuildStatus, DeckView } from './state'
+import { buildStatusText, type BuildStatus, type DeckView } from './state'
 
 export type Mode = 'pdf' | 'html'
 
@@ -21,22 +21,6 @@ interface Props {
   onPageCount: (count: number | null) => void
   onRebuild: () => void
   onLog: () => void
-}
-
-function statusText(b: BuildStatus | undefined): string {
-  if (!b) return ''
-  switch (b.state) {
-    case 'queued':
-      return `${b.kind.toUpperCase()} build queued`
-    case 'running':
-      return `Building ${b.kind.toUpperCase()}…`
-    case 'busy':
-      return b.message || 'Machine busy, retrying…'
-    case 'ok':
-      return `${b.kind.toUpperCase()} built`
-    case 'failed':
-      return `${b.kind.toUpperCase()} build failed${b.message ? `: ${b.message}` : ''}`
-  }
 }
 
 /** The deck's PDF or HTML, with the PDF | HTML switch (Marp decks) and the build status line. */
@@ -72,7 +56,7 @@ export function Viewer({ deck, mode, onMode, slide, slideCount, version, url, ju
         )}
       </div>
       <div className={`status-line${build?.state === 'failed' ? ' failed' : ''}`}>
-        <span className="status-text">{statusText(build)}</span>
+        <span className="status-text">{buildStatusText(build)}</span>
         <span className="spacer" />
         {!deck.is_pdf_only && <button onClick={onRebuild}>Rebuild</button>}
         <button onClick={onLog}>Build log</button>

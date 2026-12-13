@@ -17,6 +17,23 @@ pub const RETRY_DELAY: Duration = Duration::from_secs(5);
 /// The build log keeps its last 200 KB.
 pub const LOG_LIMIT: usize = 200 * 1024;
 pub const BUSY_MESSAGE: &str = "machine busy / low memory, retrying";
+/// What marp-cli prints when it finds no Chrome, Chromium or Edge for PDF output.
+const NO_BROWSER: &str = "No suitable browser";
+
+/// The status line of a failed build: names a missing command (exit 127) or browser.
+fn failure_message(code: i32, no_browser: bool) -> String {
+    let hint = if code == 127 {
+        ": command not found — install it (inside WSL on Windows) or set the command in Settings"
+    } else if no_browser {
+        ": marp-cli found no browser — install Chromium or Chrome (inside WSL on Windows)"
+    } else {
+        ""
+    };
+    format!("build failed (exit {code}){hint}")
+}
+
+/// After a build's process ends, its remaining output is read for at most this long.
+pub const OUTPUT_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -228,7 +245,11 @@ impl Shared {
         let mut retries = 0;
         loop {
             (self.status)(job, BuildState::Running, "");
-            let res = self.runner.run(job, &|s| self.log.push(s));
+            let no_browser = std::cell::Cell::new(false);
+            let res = self.runner.run(job, &|s| {
+                no_browser.set(no_browser.get() || s.contains(NO_BROWSER));
+                self.log.push(s)
+            });
             if self.cancelled(gen) {
                 return (BuildState::Failed, "cancelled".into());
             }
@@ -243,7 +264,7 @@ impl Shared {
                     }
                 }
                 Ok(Some(BUSY_EXIT)) => return (BuildState::Failed, format!("gave up after {retries} retries: {BUSY_MESSAGE}")),
-                Ok(Some(c)) => return (BuildState::Failed, format!("build failed (exit {c})")),
+                Ok(Some(c)) => return (BuildState::Failed, failure_message(c, no_browser.get())),
                 Ok(None) => return (BuildState::Failed, "build stopped".into()),
             }
         }
@@ -360,6 +381,38 @@ mod tests {
         assert_eq!((last.2, last.3.as_str()), (BuildState::Failed, "build failed (exit 2)"));
     }
 
+    /// Prints `text` and exits with `code`.
+    struct Says(i32, &'static str);
+    impl BuildRunner for Says {
+        fn run(&self, _job: &BuildJob, log: &dyn Fn(&str)) -> io::Result<Option<i32>> {
+            log(self.1);
+            Ok(Some(self.0))
+        }
+    }
+
+    fn failure_of(code: i32, text: &'static str) -> String {
+        let seen: Seen = Arc::default();
+        let s = seen.clone();
+        let q = BuildQueue::new(Arc::new(Says(code, text)), Duration::from_millis(1), Arc::new(move |j, st, m| s.lock().unwrap().push((j.deck_index, j.kind, st, m.to_string()))));
+        q.enqueue(job(0, BuildKind::Pdf));
+        assert!(q.wait_idle(Duration::from_secs(5)));
+        let last = seen.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last.2, BuildState::Failed);
+        last.3
+    }
+
+    #[test]
+    fn missing_command_and_missing_browser_are_named() {
+        assert_eq!(
+            failure_of(127, "bash: line 1: make: command not found\n"),
+            "build failed (exit 127): command not found — install it (inside WSL on Windows) or set the command in Settings"
+        );
+        let m = failure_of(1, "[  ERROR ] No suitable browser found. Please ensure Google Chrome, Chromium, or Microsoft Edge to be installed.\n");
+        assert_eq!(m, "build failed (exit 1): marp-cli found no browser — install Chromium or Chrome (inside WSL on Windows)");
+        // Other failures keep the plain message.
+        assert_eq!(failure_of(2, "make: *** [pdf] Error 2\n"), "build failed (exit 2)");
+    }
+
     #[test]
     fn dedups_waiting_jobs_fifo() {
         let fake = Fake::new(&[], true);
@@ -426,6 +479,25 @@ mod tests {
         let out = out.into_inner().unwrap();
         assert!(out.contains("out") && out.contains("err"), "{out}");
     }
+
+    /// A build that leaves a background process holding its stdout (a Chrome helper, a
+    /// server started by a Makefile) ends when the build's own process ends, plus a short
+    /// grace for the last output; it must not block the app-wide queue.
+    #[cfg(unix)]
+    #[test]
+    fn process_runner_does_not_wait_for_a_daemonised_grandchild() {
+        let r = ProcessRunner::default();
+        let mut j = job(0, BuildKind::Pdf);
+        j.program = "sh".into();
+        j.args = vec!["-c".into(), "sleep 8 & echo built; exit 0".into()];
+        let out = Mutex::new(String::new());
+        let t = Instant::now();
+        let code = r.run(&j, &|s| out.lock().unwrap().push_str(s)).unwrap();
+        let took = t.elapsed();
+        assert_eq!(code, Some(0));
+        assert!(out.into_inner().unwrap().contains("built"));
+        assert!(took < Duration::from_secs(5), "blocked by the grandchild for {took:?}");
+    }
 }
 
 /// Runs a job as a child process (its own process group on Unix, so cancel stops it all).
@@ -456,7 +528,6 @@ impl BuildRunner for ProcessRunner {
         let mut child = cmd.spawn()?;
         *self.pid.lock().unwrap() = Some(child.id());
         let (tx, rx) = std::sync::mpsc::channel::<String>();
-        let mut readers = vec![];
         let pipes: Vec<Box<dyn io::Read + Send>> = [
             child.stdout.take().map(|p| Box::new(p) as Box<dyn io::Read + Send>),
             child.stderr.take().map(|p| Box::new(p) as Box<dyn io::Read + Send>),
@@ -466,7 +537,8 @@ impl BuildRunner for ProcessRunner {
         .collect();
         for pipe in pipes {
             let tx = tx.clone();
-            readers.push(std::thread::spawn(move || {
+            // Detached: a background process may hold the pipe for a long time.
+            std::thread::spawn(move || {
                 let mut r = io::BufReader::new(pipe);
                 let mut line = Vec::new();
                 while r.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
@@ -475,16 +547,38 @@ impl BuildRunner for ProcessRunner {
                     }
                     line.clear();
                 }
-            }));
+            });
         }
         drop(tx);
-        for chunk in rx {
-            log(&chunk);
+        // Log while the build runs. Once its own process has ended, take the rest of the
+        // output for at most OUTPUT_GRACE: a process it started in the background (a Chrome
+        // helper, a server from a Makefile) inherits the pipes and may keep them open.
+        let mut ended: Option<(io::Result<std::process::ExitStatus>, std::time::Instant)> = None;
+        loop {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(chunk) => log(&chunk),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if ended.is_none() {
+                match child.try_wait() {
+                    Ok(None) => {}
+                    Ok(Some(st)) => ended = Some((Ok(st), std::time::Instant::now())),
+                    Err(e) => ended = Some((Err(e), std::time::Instant::now())),
+                }
+            }
+            if ended.as_ref().is_some_and(|(_, at)| at.elapsed() >= OUTPUT_GRACE) {
+                break;
+            }
         }
-        let status = child.wait();
+        // Pipes closed before the process ended: wait for it.
+        let status = match ended {
+            Some((st, _)) => st,
+            None => child.wait(),
+        };
         *self.pid.lock().unwrap() = None;
-        for r in readers {
-            let _ = r.join();
+        while let Ok(chunk) = rx.try_recv() {
+            log(&chunk);
         }
         Ok(status?.code())
     }

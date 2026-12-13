@@ -222,3 +222,33 @@ export function servePath(root: string, path: string): string | null {
     .map((s) => encodeURIComponent(s))
     .join('/')
 }
+
+// MARK: status and notices
+
+/** The viewer's build status line. The backend's failure message may already start with
+ * "build failed (exit N): …" (a missing command or browser); it is not repeated. */
+export function buildStatusText(b: BuildStatus | undefined): string {
+  if (!b) return ''
+  const kind = b.kind.toUpperCase()
+  switch (b.state) {
+    case 'queued':
+      return `${kind} build queued`
+    case 'running':
+      return `Building ${kind}…`
+    case 'busy':
+      return b.message || 'Machine busy, retrying…'
+    case 'ok':
+      return `${kind} built`
+    case 'failed':
+      if (b.message.startsWith('build failed')) return `${kind} ${b.message}`
+      return `${kind} build failed${b.message ? `: ${b.message}` : ''}`
+  }
+}
+
+export const HOOKS_UNREACHABLE_NOTICE =
+  "Claude's hooks did not answer. M+Code now ends a turn after 3 s without file changes."
+
+/** The notice after `hooks-reachable`: the hooks-unreachable notice goes, any other stays. */
+export function noticeAfterHooksReachable(notice: string | null): string | null {
+  return notice === HOOKS_UNREACHABLE_NOTICE ? null : notice
+}
