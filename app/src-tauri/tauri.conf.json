@@ -10,12 +10,27 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "windows": [{ "label": "main", "title": "M+Code", "width": 1280, "height": 800 }],
-    "security": { "csp": null }
+    "windows": [
+      {
+        "label": "main",
+        "title": "M+Code",
+        "width": 1280,
+        "height": 800
+      }
+    ],
+    "security": {
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": []
+      }
+    }
   },
   "bundle": {
     "active": true,
     "targets": "all",
-    "icon": ["icons/icon.png"]
+    "icon": [
+      "icons/icon.png"
+    ]
   }
 }

@@ -54,6 +54,7 @@ async fn agent_stop(state: AppStateRef<'_>) -> Result<(), String> {
 
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let config = app.path().app_config_dir()?;
             let state = AppState::new(config.join("settings.json"), &std::env::temp_dir())?;
