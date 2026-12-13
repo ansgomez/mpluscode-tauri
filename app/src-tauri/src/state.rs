@@ -16,6 +16,8 @@ pub trait AgentObserver: Send + Sync + 'static {
     /// `generic`: a profile without hooks; `hooks`: Claude got the hook settings file.
     fn agent_started(&self, generic: bool, hooks: bool);
     fn agent_stopped(&self);
+    /// A hook request with the right token arrived (any event, also ones not parsed).
+    fn hook_request(&self) {}
 }
 
 /// Where agent output and exits go (Tauri events in the app, a recorder in tests).
@@ -139,6 +141,13 @@ impl AppState {
         }
     }
 
+    /// A hook request with the right token arrived (any event): the hooks work.
+    pub fn hook_request(&self, _event: &str) {
+        if let Some(o) = self.observer() {
+            o.hook_request();
+        }
+    }
+
     /// Every hook request lands here (on the connection's thread).
     pub fn handle_hook(&self, e: HookEvent) -> Option<String> {
         if let Some(id) = event_session_id(&e) {
@@ -156,7 +165,17 @@ impl AppState {
         }
         let token = agent::new_token();
         let me = self.me.clone();
-        let (server, addr) = HookServer::start(token.clone(), bind_addrs(), move |e| me.upgrade().and_then(|st| st.handle_hook(e)))?;
+        let me2 = self.me.clone();
+        let (server, addr) = HookServer::start_observed(
+            token.clone(),
+            bind_addrs(),
+            move |event| {
+                if let Some(st) = me2.upgrade() {
+                    st.hook_request(event);
+                }
+            },
+            move |e| me.upgrade().and_then(|st| st.handle_hook(e)),
+        )?;
         *g = Some(HookRuntime { server, addr, token: token.clone() });
         Ok((addr, token))
     }

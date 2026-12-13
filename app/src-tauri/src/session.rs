@@ -16,17 +16,19 @@ use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 /// PDF reload after the file has been quiet this long.
 pub const RELOAD_QUIET: Duration = Duration::from_secs(1);
 /// A watch turn (generic profile) ends after this long without changes (as Swift GenericTurns).
 pub const TURN_QUIET: Duration = Duration::from_secs(3);
-/// Claude with hooks changed files and no hook call came this long after: hooks are unreachable.
-pub const HOOK_GRACE: Duration = Duration::from_secs(15);
-/// The longest a prompt waits for its baseline scan; later, the turn is untracked.
-pub const SCAN_TIMEOUT: Duration = Duration::from_secs(8);
+/// Claude started with the hook settings and no hook request (any event, `SessionStart`
+/// included) came this long after the start: hooks are unreachable.
+pub const HOOK_GRACE: Duration = Duration::from_secs(20);
+/// The prompt hook's reply comes at most this long after the request arrived; a baseline
+/// scan that is not done by then is dropped (the turn is untracked).
+pub const PROMPT_DEADLINE: Duration = Duration::from_secs(8);
 
 // MARK: views and events
 
@@ -156,7 +158,7 @@ pub struct SessionConfig {
     pub reload_quiet: Duration,
     pub turn_quiet: Duration,
     pub hook_grace: Duration,
-    pub scan_timeout: Duration,
+    pub prompt_deadline: Duration,
     /// Start file watchers (off in tests that feed paths by hand).
     pub watch: bool,
     /// Builds get the login shell's PATH (Unix).
@@ -174,7 +176,7 @@ impl SessionConfig {
             reload_quiet: RELOAD_QUIET,
             turn_quiet: TURN_QUIET,
             hook_grace: HOOK_GRACE,
-            scan_timeout: SCAN_TIMEOUT,
+            prompt_deadline: PROMPT_DEADLINE,
             watch: true,
             login_path: true,
         }
@@ -319,7 +321,8 @@ struct State {
     deck: Option<usize>,
     slide: Option<usize>,
     epoch: u64,
-    has_make: Option<bool>,
+    /// `make` where builds run: probed in the background at course open.
+    has_make: Arc<OnceLock<bool>>,
     agent: AgentMode,
     hooks_seen: bool,
     /// Claude's hooks are unreachable: turns come from file watching.
@@ -356,7 +359,6 @@ pub struct Session {
     /// Watched changes since the open watch turn began.
     pending: AtomicBool,
     /// The hook grace timer runs.
-    grace_armed: AtomicBool,
     unreachable_reported: AtomicBool,
     reload_set: Mutex<BTreeSet<(u64, usize)>>,
     reload: Debouncer,
@@ -377,6 +379,11 @@ impl AgentObserver for Observer {
     fn agent_stopped(&self) {
         if let Some(s) = self.0.upgrade() {
             s.agent_stopped();
+        }
+    }
+    fn hook_request(&self) {
+        if let Some(s) = self.0.upgrade() {
+            s.hooks_seen();
         }
     }
 }
@@ -410,7 +417,6 @@ impl Session {
                 state: Mutex::new(State::default()),
                 turn: Mutex::new(TurnSlot::default()),
                 pending: AtomicBool::new(false),
-                grace_armed: AtomicBool::new(false),
                 unreachable_reported: AtomicBool::new(false),
                 reload_set: Mutex::new(BTreeSet::new()),
                 watcher: Mutex::new(None),
@@ -495,9 +501,16 @@ impl Session {
             st.settings = settings;
             st.deck = None;
             st.slide = None;
-            st.has_make = None;
-            st.watching()
+            st.has_make = Arc::new(OnceLock::new());
+            (st.watching(), st.has_make.clone(), st.settings.wsl_distro.clone())
         };
+        let (watching, make, distro) = watching;
+        // Probe `make` now (on Windows it starts WSL): never on a hook's reply path.
+        let probe = self.cfg.make_probe.clone();
+        let platform = self.cfg.platform;
+        std::thread::spawn(move || {
+            make.get_or_init(|| probe(platform, distro.as_deref()));
+        });
         self.restart_watcher();
         if watching {
             self.begin_watch_async();
@@ -598,17 +611,11 @@ impl Session {
     fn job(&self, deck_index: usize, kind: BuildKind) -> Option<BuildJob> {
         let (course, settings, epoch, cached) = {
             let st = self.st();
-            (st.course.clone()?, st.settings.clone(), st.epoch, st.has_make)
+            (st.course.clone()?, st.settings.clone(), st.epoch, st.has_make.clone())
         };
         let deck = course.decks.get(deck_index).filter(|d| !d.is_pdf_only())?;
-        let has_make = cached.unwrap_or_else(|| {
-            let b = (self.cfg.make_probe)(self.cfg.platform, settings.wsl_distro.as_deref());
-            let mut st = self.st();
-            if st.epoch == epoch {
-                st.has_make = Some(b);
-            }
-            b
-        });
+        // Waits for the probe started at course open if it still runs.
+        let has_make = *cached.get_or_init(|| (self.cfg.make_probe)(self.cfg.platform, settings.wsl_distro.as_deref()));
         let env = Env {
             has_heavy: course.root.join("toolkit/tools/heavy.sh").is_file(),
             has_makefile: deck.folder.join("Makefile").is_file(),
@@ -682,20 +689,10 @@ impl Session {
 
     /// A hook call (on its connection's thread); the context line for a submitted prompt.
     pub fn handle_hook(&self, e: HookEvent) -> Option<String> {
-        let was_fallback = {
-            let mut st = self.st();
-            st.hooks_seen = true;
-            std::mem::replace(&mut st.fallback, false)
-        };
-        self.grace.cancel();
-        self.grace_armed.store(false, Ordering::SeqCst);
-        if was_fallback {
-            // Hooks work after all: the open watch turn ends at the next prompt or stop.
-            self.quiet.cancel();
-            self.pending.store(false, Ordering::SeqCst);
-        }
+        let arrived = Instant::now();
+        self.hooks_seen();
         match e {
-            HookEvent::PromptSubmitted { .. } => Some(self.prompt_submitted()),
+            HookEvent::PromptSubmitted { .. } => Some(self.prompt_submitted(arrived)),
             HookEvent::Stopped { .. } => {
                 self.end_turn(true);
                 None
@@ -708,14 +705,53 @@ impl Session {
         }
     }
 
-    /// Ends an open turn, then opens one with a baseline scan (Marp) and returns the line.
-    fn prompt_submitted(&self) -> String {
-        let mut t = self.turn.lock().unwrap();
-        if t.open.is_some() {
-            self.finish(&mut t, false);
+    /// A hook request with the right token arrived (any event): hooks work.
+    fn hooks_seen(&self) {
+        let was_fallback = {
+            let mut st = self.st();
+            st.hooks_seen = true;
+            std::mem::replace(&mut st.fallback, false)
+        };
+        self.grace.cancel();
+        if was_fallback {
+            // Hooks work after all: the open watch turn ends at the next prompt or stop.
+            self.quiet.cancel();
+            self.pending.store(false, Ordering::SeqCst);
         }
+    }
+
+    /// Returns the context line (from the selection only) by `prompt_deadline` after
+    /// `arrived`. In the background: the open turn ends, then the new turn's baseline scan
+    /// runs; a baseline not done before the reply is dropped (it could hold the agent's edits).
+    fn prompt_submitted(&self, arrived: Instant) -> String {
         let line = self.context();
-        t.open = self.open_turn(Some(self.cfg.scan_timeout));
+        let replied = Arc::new(Mutex::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let w = self.me.clone();
+        let r2 = replied.clone();
+        std::thread::spawn(move || {
+            let Some(s) = w.upgrade() else { return };
+            let mut t = s.turn.lock().unwrap();
+            if t.open.is_some() {
+                s.finish(&mut t, false);
+            }
+            let mut turn = s.open_turn();
+            // Under `replied`: either the reply waits for this baseline, or it is dropped.
+            let late = *r2.lock().unwrap();
+            if late {
+                if let Some(o) = turn.as_mut() {
+                    o.baseline = None;
+                    o.texts.clear();
+                }
+            }
+            t.open = turn;
+            drop(t);
+            let _ = tx.send(());
+        });
+        let left = self.cfg.prompt_deadline.saturating_sub(arrived.elapsed());
+        if rx.recv_timeout(left).is_err() {
+            *replied.lock().unwrap() = true;
+        }
         line
     }
 
@@ -729,9 +765,8 @@ impl Session {
         self.finish(&mut t, false);
     }
 
-    /// A turn opened now: the course's hashes and deck texts (Marp), waiting at most
-    /// `timeout` for them (the turn is untracked after that).
-    fn open_turn(&self, timeout: Option<Duration>) -> Option<OpenTurn> {
+    /// A turn opened now: the course's hashes and deck texts (Marp).
+    fn open_turn(&self) -> Option<OpenTurn> {
         let (course, epoch) = {
             let st = self.st();
             (st.course.clone()?, st.epoch)
@@ -739,22 +774,8 @@ impl Session {
         if course.kind == CourseKind::Pdf {
             return Some(OpenTurn { epoch, baseline: None, texts: HashMap::new() });
         }
-        let scanner = self.cfg.scanner.clone();
-        let work = move || {
-            let state = scanner.scan(&course.root, &outputs(&course)).ok();
-            let texts = if state.is_some() { read_texts(&course) } else { HashMap::new() };
-            (state, texts)
-        };
-        let (baseline, texts) = match timeout {
-            None => work(),
-            Some(t) => {
-                let (tx, rx) = std::sync::mpsc::channel();
-                std::thread::spawn(move || {
-                    let _ = tx.send(work());
-                });
-                rx.recv_timeout(t).unwrap_or_default()
-            }
-        };
+        let baseline = self.cfg.scanner.scan(&course.root, &outputs(&course)).ok();
+        let texts = if baseline.is_some() { read_texts(&course) } else { HashMap::new() };
         Some(OpenTurn { epoch, baseline, texts })
     }
 
@@ -822,7 +843,6 @@ impl Session {
 
     fn agent_started(&self, generic: bool, hooks: bool) {
         self.grace.cancel();
-        self.grace_armed.store(false, Ordering::SeqCst);
         self.quiet.cancel();
         self.pending.store(false, Ordering::SeqCst);
         // A restart: the previous run's turn is nobody's.
@@ -836,6 +856,9 @@ impl Session {
         };
         if unreachable {
             self.report_unreachable();
+        } else if !generic {
+            // Claude got the hook settings: some hook request must come within the window.
+            self.grace.poke();
         }
         if watching {
             self.begin_watch_async();
@@ -884,16 +907,16 @@ impl Session {
         if !self.st().watching() || t.open.is_some() {
             return;
         }
-        t.open = self.open_turn(None);
+        t.open = self.open_turn();
     }
 
     /// Changed root-relative paths from the watcher.
     pub fn files_changed(&self, paths: Vec<String>) {
-        let (epoch, pdf, mode, watching, hooks_seen, hits) = {
+        let (epoch, pdf, watching, hits) = {
             let st = self.st();
             let hits: Vec<Hit> = paths.iter().filter_map(|p| st.map.classify(p)).collect();
             let pdf = st.course.as_ref().is_some_and(|c| c.kind == CourseKind::Pdf);
-            (st.epoch, pdf, st.agent, st.watching(), st.hooks_seen, hits)
+            (st.epoch, pdf, st.watching(), hits)
         };
         let mut activity = false;
         let mut reload = false;
@@ -910,14 +933,9 @@ impl Session {
         if reload {
             self.reload.poke();
         }
-        if !activity {
-            return;
-        }
-        if watching {
+        if activity && watching {
             self.pending.store(true, Ordering::SeqCst);
             self.quiet.poke();
-        } else if mode == AgentMode::Hooks && !hooks_seen && !self.grace_armed.swap(true, Ordering::SeqCst) {
-            self.grace.poke();
         }
     }
 
@@ -953,10 +971,7 @@ impl Session {
             st.fallback = true;
         }
         self.report_unreachable();
-        // The change that raised the alarm ends a turn after the quiet period.
         self.begin_watch_async();
-        self.pending.store(true, Ordering::SeqCst);
-        self.quiet.poke();
     }
 
     fn restart_watcher(&self) {
@@ -1024,11 +1039,16 @@ mod tests {
         }
     }
 
+    /// Counts scans; with `slow` set, each scan takes `SLOW_SCAN`.
     #[derive(Default)]
-    struct Counting(AtomicUsize);
+    struct Counting(AtomicUsize, AtomicBool);
+    const SLOW_SCAN: Duration = Duration::from_millis(1500);
     impl Scanner for Counting {
         fn scan(&self, root: &Path, exclude: &[PathBuf]) -> io::Result<TreeState> {
             self.0.fetch_add(1, Ordering::SeqCst);
+            if self.1.load(Ordering::SeqCst) {
+                std::thread::sleep(SLOW_SCAN);
+            }
             scan_tree(root, exclude)
         }
     }
@@ -1082,6 +1102,10 @@ mod tests {
 
     /// course/{AGENTS.md, l/a (deck, built), l/b (deck, built)}.
     fn marp_fixture() -> Fx {
+        marp_fixture_with(|_| {})
+    }
+
+    fn marp_fixture_with(f: impl FnOnce(&mut SessionConfig)) -> Fx {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().join("course");
         put(&root.join("AGENTS.md"), "rules");
@@ -1095,15 +1119,19 @@ mod tests {
             age(&dir.join(format!("{n}.pdf")), 50);
             age(&dir.join(format!("{n}.html")), 50);
         }
-        fixture(d)
+        fixture_with(d, f)
     }
 
     fn fixture(d: tempfile::TempDir) -> Fx {
+        fixture_with(d, |_| {})
+    }
+
+    fn fixture_with(d: tempfile::TempDir, f: impl FnOnce(&mut SessionConfig)) -> Fx {
         let rec = Arc::new(Rec::default());
         let scans = Arc::new(Counting::default());
         let runs = Arc::new(Runs::default());
         let app = AppState::new(d.path().join("settings.json"), d.path()).unwrap();
-        let cfg = SessionConfig {
+        let mut cfg = SessionConfig {
             platform: Platform::Unix,
             scanner: scans.clone(),
             runner: runs.clone(),
@@ -1112,10 +1140,11 @@ mod tests {
             reload_quiet: Duration::from_millis(50),
             turn_quiet: Duration::from_millis(100),
             hook_grace: Duration::from_millis(100),
-            scan_timeout: Duration::from_secs(5),
+            prompt_deadline: Duration::from_secs(5),
             watch: false,
             login_path: false,
         };
+        f(&mut cfg);
         let s = Session::new(app, rec.clone(), cfg);
         s.install();
         Fx { d, s, rec, scans, runs }
@@ -1290,32 +1319,88 @@ mod tests {
         assert_eq!(fx.rec.turns().len(), 2);
     }
 
+    fn unreachable_count(fx: &Fx) -> usize {
+        fx.rec.all().iter().filter(|e| **e == AppEvent::HooksUnreachable).count()
+    }
+
     #[test]
-    fn hooks_unreachable_once_and_watch_fallback() {
+    fn hooks_unreachable_once_without_settings_file() {
         let fx = marp_fixture();
+        fx.s.open_folder(&fx.root()).unwrap();
+        fx.s.select(Some(0), None).unwrap();
+        // Claude without the hook settings file (or helper): at once, and only once.
+        fx.s.agent_started(false, false);
+        fx.s.agent_started(false, false);
+        assert_eq!(unreachable_count(&fx), 1);
+    }
+
+    #[test]
+    fn file_change_before_any_prompt_does_not_raise_hooks_unreachable() {
+        let fx = marp_fixture_with(|c| c.hook_grace = Duration::from_millis(150));
+        fx.s.open_folder(&fx.root()).unwrap();
+        fx.s.agent_started(false, true);
+        // Claude's SessionStart hook arrives (not a parsed event), then the user edits a file.
+        fx.s.app.hook_request("SessionStart");
+        fx.s.files_changed(vec!["l/a/a.md".into()]);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(unreachable_count(&fx), 0);
+        assert!(fx.rec.turns().is_empty());
+    }
+
+    #[test]
+    fn no_hook_request_within_window_after_start_raises_hooks_unreachable() {
+        let fx = marp_fixture_with(|c| c.hook_grace = Duration::from_millis(150));
+        fx.s.open_folder(&fx.root()).unwrap();
+        fx.s.select(Some(0), None).unwrap();
+        fx.s.agent_started(false, true);
+        // No file change needed: silence after the start is the evidence.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(unreachable_count(&fx), 0, "fired before the window ended");
+        fx.rec.wait_for("hooks-unreachable", |e| e.contains(&AppEvent::HooksUnreachable));
+        // Watch turns take over.
+        let root = fx.root();
+        let t = Instant::now();
+        while fx.scans() < 1 && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fs::write(root.join("l/a/a.md"), DECK.replace("# Two", "# 2")).unwrap();
+        fx.s.files_changed(vec!["l/a/a.md".into()]);
+        fx.rec.wait_for("fallback turn end", |e| e.iter().any(|e| matches!(e, AppEvent::TurnEnded(_))));
+        assert_eq!(fx.rec.turns(), [TurnEnded { changed_decks: vec![0], jump: Some((0, 2)) }]);
+    }
+
+    #[test]
+    fn session_start_request_within_window_prevents_hooks_unreachable() {
+        let fx = marp_fixture_with(|c| c.hook_grace = Duration::from_millis(150));
+        fx.s.open_folder(&fx.root()).unwrap();
+        fx.s.agent_started(false, true);
+        fx.s.app.hook_request("SessionStart");
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(unreachable_count(&fx), 0);
+    }
+
+    #[test]
+    fn prompt_reply_meets_its_deadline_despite_slow_scans() {
+        let deadline = Duration::from_millis(200);
+        let fx = marp_fixture_with(|c| c.prompt_deadline = deadline);
         let root = fx.root();
         fx.s.open_folder(&root).unwrap();
-        fx.s.select(Some(0), None).unwrap();
-        // Claude without the hook settings file.
-        fx.s.agent_started(false, false);
-        fx.s.agent_started(false, false);
-        let n = |fx: &Fx| fx.rec.all().iter().filter(|e| **e == AppEvent::HooksUnreachable).count();
-        assert_eq!(n(&fx), 1);
-        // Claude with hooks, but files change and no hook call comes.
-        let fx = marp_fixture();
-        fx.s.open_folder(&fx.root()).unwrap();
-        fx.s.agent_started(false, true);
-        fx.s.files_changed(vec!["l/a/a.md".into()]);
-        fx.rec.wait_for("hooks-unreachable", |e| e.contains(&AppEvent::HooksUnreachable));
-        fx.rec.wait_for("fallback turn end", |e| e.iter().any(|e| matches!(e, AppEvent::TurnEnded(_))));
-        // A hook call in time cancels the alarm.
-        let fx = marp_fixture();
-        fx.s.open_folder(&fx.root()).unwrap();
-        fx.s.agent_started(false, true);
-        fx.s.files_changed(vec!["l/a/a.md".into()]);
-        hook(&fx, HookEvent::ToolUsed { name: "Edit".into(), paths: vec![], ran_shell: false, session_id: None });
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(n(&fx), 0);
+        fx.s.select(Some(0), Some(2)).unwrap();
+        // A previous turn is open; from now on every scan takes 1.5 s.
+        hook(&fx, HookEvent::PromptSubmitted { session_id: None }).unwrap();
+        fx.scans.1.store(true, Ordering::SeqCst);
+        let t = Instant::now();
+        let line = hook(&fx, HookEvent::PromptSubmitted { session_id: None }).unwrap();
+        let took = t.elapsed();
+        assert!(took < deadline + Duration::from_millis(300), "reply took {took:?}");
+        assert!(line.contains("Selected slide: 2 \"Two\""), "{line}");
+        // The late baseline is not used: the turn is untracked (no changed decks, no jump).
+        fx.scans.1.store(false, Ordering::SeqCst);
+        fs::write(root.join("l/a/a.md"), DECK.replace("# Three", "# 3")).unwrap();
+        hook(&fx, HookEvent::Stopped { session_id: None });
+        let turns = fx.rec.turns();
+        assert_eq!(turns.len(), 2, "{turns:?}");
+        assert_eq!(turns[1], TurnEnded { changed_decks: vec![], jump: None });
     }
 
     #[test]

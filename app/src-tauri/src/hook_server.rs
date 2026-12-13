@@ -18,6 +18,7 @@ const MAX_CONNECTIONS: usize = 64;
 
 /// Gets each parsed hook event; returns the context line for `PromptSubmitted`.
 pub type Handler = Arc<dyn Fn(HookEvent) -> Option<String> + Send + Sync>;
+type OnRequest = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub struct HookServer {
     addrs: Vec<SocketAddr>,
@@ -33,6 +34,10 @@ impl HookServer {
         bind: Vec<IpAddr>,
         handler: impl Fn(HookEvent) -> Option<String> + Send + Sync + 'static,
     ) -> io::Result<(HookServer, SocketAddr)> {
+        Self::start_inner(token, bind, Arc::new(|_: &str| {}), Arc::new(handler))
+    }
+
+    fn start_inner(token: String, bind: Vec<IpAddr>, on_request: OnRequest, handler: Handler) -> io::Result<(HookServer, SocketAddr)> {
         let first = *bind.first().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no address to bind"))?;
         if bind.iter().any(IpAddr::is_unspecified) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "refusing to bind an unspecified address"));
@@ -48,14 +53,14 @@ impl HookServer {
         }
         let addrs = listeners.iter().map(|l| l.local_addr()).collect::<io::Result<Vec<_>>>()?;
         let stop = Arc::new(AtomicBool::new(false));
-        let handler: Handler = Arc::new(handler);
         let token: Arc<str> = token.into();
         let active = Arc::new(AtomicUsize::new(0));
         for l in listeners {
             let (stop, handler, token, active) = (stop.clone(), handler.clone(), token.clone(), active.clone());
+            let on_request = on_request.clone();
             std::thread::Builder::new()
                 .name("mpluscode-hook-accept".into())
-                .spawn(move || accept_loop(l, stop, handler, token, active))?;
+                .spawn(move || accept_loop(l, stop, on_request, handler, token, active))?;
         }
         let first_addr = addrs[0];
         Ok((HookServer { addrs, stop }, first_addr))
@@ -64,6 +69,17 @@ impl HookServer {
     /// Bound addresses (the first one goes into `MPLUSCODE_HOOK_ADDR`).
     pub fn addrs(&self) -> &[SocketAddr] {
         &self.addrs
+    }
+
+    /// As `start`; `on_request` gets the event name of every request with the right token,
+    /// also of events `parse_hook` does not know (such as `SessionStart`).
+    pub fn start_observed(
+        token: String,
+        bind: Vec<IpAddr>,
+        on_request: impl Fn(&str) + Send + Sync + 'static,
+        handler: impl Fn(HookEvent) -> Option<String> + Send + Sync + 'static,
+    ) -> io::Result<(HookServer, SocketAddr)> {
+        Self::start_inner(token, bind, Arc::new(on_request), Arc::new(handler))
     }
 
     /// Stops accepting (idempotent). Connections already accepted finish.
@@ -105,7 +121,7 @@ pub fn bind_addrs() -> Vec<IpAddr> {
     v
 }
 
-fn accept_loop(l: TcpListener, stop: Arc<AtomicBool>, handler: Handler, token: Arc<str>, active: Arc<AtomicUsize>) {
+fn accept_loop(l: TcpListener, stop: Arc<AtomicBool>, on_request: OnRequest, handler: Handler, token: Arc<str>, active: Arc<AtomicUsize>) {
     for conn in l.incoming() {
         if stop.load(Ordering::SeqCst) {
             break;
@@ -115,9 +131,9 @@ fn accept_loop(l: TcpListener, stop: Arc<AtomicBool>, handler: Handler, token: A
             active.fetch_sub(1, Ordering::SeqCst);
             continue; // dropped: closed
         }
-        let (handler, token, active2) = (handler.clone(), token.clone(), active.clone());
+        let (handler, token, active2, on_request) = (handler.clone(), token.clone(), active.clone(), on_request.clone());
         let spawned = std::thread::Builder::new().name("mpluscode-hook-conn".into()).spawn(move || {
-            serve(stream, &handler, &token);
+            serve(stream, &on_request, &handler, &token);
             active2.fetch_sub(1, Ordering::SeqCst);
         });
         if spawned.is_err() {
@@ -128,7 +144,7 @@ fn accept_loop(l: TcpListener, stop: Arc<AtomicBool>, handler: Handler, token: A
 
 /// Reads one request line; a bad token, bad JSON or an oversize line closes the connection
 /// without a reply.
-fn serve(stream: TcpStream, handler: &Handler, token: &str) {
+fn serve(stream: TcpStream, on_request: &OnRequest, handler: &Handler, token: &str) {
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     let Some(line) = read_line(&stream) else { return };
@@ -136,6 +152,7 @@ fn serve(stream: TcpStream, handler: &Handler, token: &str) {
     if !token_eq(req.token.as_bytes(), token.as_bytes()) {
         return;
     }
+    on_request(&req.event);
     let context = parse_hook(&req.event, &req.payload).and_then(|e| handler(e));
     let Ok(mut out) = serde_json::to_vec(&HookResponse { context }) else { return };
     out.push(b'\n');
@@ -265,6 +282,24 @@ mod tests {
         let t = Instant::now();
         valid_answered(addr);
         assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn every_accepted_request_is_reported() {
+        let names = Arc::new(Mutex::new(Vec::<String>::new()));
+        let n2 = names.clone();
+        let (_srv, addr) = HookServer::start_observed(
+            "tok".into(),
+            vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            move |e| n2.lock().unwrap().push(e.to_string()),
+            |_| None,
+        )
+        .unwrap();
+        let out = send_raw(addr, &request("tok", "SessionStart", json!({"session_id": "s"})));
+        assert_eq!(String::from_utf8(out).unwrap(), "{\"context\":null}\n");
+        send_raw(addr, &request("bad", "Stop", json!({})));
+        send_raw(addr, &request("tok", "Stop", json!({})));
+        assert_eq!(*names.lock().unwrap(), ["SessionStart", "Stop"]);
     }
 
     #[test]

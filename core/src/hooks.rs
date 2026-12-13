@@ -67,6 +67,8 @@ pub fn parse_hook(event: &str, payload: &Value) -> Option<HookEvent> {
 pub fn claude_settings_json(hook_command: &str) -> Value {
     let hook = |event: &str| json!({"type": "command", "command": format!("{hook_command} {event}")});
     json!({"hooks": {
+        // Fires on fresh starts and on --resume: proves the hooks reach the app.
+        "SessionStart": [{"hooks": [hook("SessionStart")]}],
         "UserPromptSubmit": [{"hooks": [hook("UserPromptSubmit")]}],
         "PostToolUse": [{"matcher": "*", "hooks": [hook("PostToolUse")]}],
         "Stop": [{"hooks": [hook("Stop")]}],
@@ -132,7 +134,7 @@ mod tests {
         let v = claude_settings_json("'/x y/hook'");
         let s = v.to_string();
         assert!(!s.contains("--dangerously"));
-        for e in ["UserPromptSubmit", "PostToolUse", "Stop", "Notification"] {
+        for e in ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop", "Notification"] {
             let cmd = v["hooks"][e][0]["hooks"][0]["command"].as_str().unwrap();
             assert_eq!(cmd, format!("'/x y/hook' {e}"));
             assert_eq!(v["hooks"][e][0]["hooks"][0]["type"], "command");
