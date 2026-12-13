@@ -22,9 +22,12 @@ npm --prefix app test       # frontend tests
 npm --prefix app run tauri dev
 ```
 
+Run `scripts/prepare-sidecar.sh` again after changing `hook/` or the hook protocol (`core/src/hooks.rs`). Tauri copies the prepared helper over `target/debug/mpluscode-hook`, so a stale one also makes the helper tests run the old binary.
+
 ## Notes
 
 - The HTML viewer is sandboxed, so Marp presenter view, alerts and forms do not work inside the app. Open the built HTML in a browser for those.
+- Windows: Claude's hooks reach the app from inside WSL over the network. With the default WSL2 NAT networking the app listens on the `vEthernet (WSL…)` adapter as well as on `127.0.0.1`; it starts WSL before the agent and checks the adapter's address at every agent start. Windows Firewall may ask to allow this listener. If hooks still do not arrive (the app shows "Claude's hooks did not answer"), turn on mirrored networking, where WSL reaches the app on `127.0.0.1` directly: add `networkingMode=mirrored` under `[wsl2]` in `%UserProfile%\.wslconfig`, then run `wsl --shutdown`.
 
 ## Releases
 

@@ -29,3 +29,22 @@ Run this on a fresh install of a release build. Automated tests cover the logic;
 - [ ] At the end of an agent turn the deck rebuilds and the viewer jumps to the changed slide.
 - [ ] Hooks unreachable: block the helper (rename it) and start the agent. The app shows the hooks-unreachable fallback message and turns still end.
 - [ ] Windows only: killing the agent (close the session) ends the `claude` process inside WSL (check with `ps` in WSL).
+- [ ] Windows only, default NAT networking: cold boot, open M+Code first (WSL not yet running), open a course. The context line arrives with the first prompt, without restarting the app.
+- [ ] Windows only: after `wsl --shutdown` while the app runs, restart the agent. The context line arrives again.
+- [ ] Windows only, mirrored networking (`networkingMode=mirrored`): the context line arrives.
+- [ ] Windows only: a folder in a non-default distro (`\\wsl.localhost\<other distro>\...`, distro setting empty): the agent and the builds run in that distro.
+- [ ] A missing tool: with `make` or `claude` missing (inside WSL on Windows), the build status line says "command not found"; without Chromium/Chrome a plain Marp PDF build says so.
+
+## Builds
+
+- [ ] A deck folder named `a $HOME b` builds (Windows: inside WSL too), and the output lands in that folder.
+- [ ] A deck file named `slides.MD` (upper case) builds on Linux and inside WSL.
+
+## Security checks before going public
+
+Do these on Windows (WebView2), Linux (WebKitGTK) and macOS (WebKit).
+
+- [ ] Inside the deck iframe, `window.__TAURI_INTERNALS__` is undefined: open the devtools, pick the deck iframe as the console context, and run `typeof window.__TAURI_INTERNALS__`. Expected: `"undefined"`. Also `fetch('ipc://localhost/agent_write')` (Windows: `http://ipc.localhost/agent_write`) from that context is rejected.
+- [ ] A deck link with `target="_top"` (add `<a href="https://example.com" target="_top">x</a>` to a test deck, rebuild, click it) does not replace the app: the app stays, and the link opens in the system browser or nothing happens.
+- [ ] The hook port refuses requests without the token: while the agent runs, read the port from `MPLUSCODE_HOOK_ADDR` in the agent's environment, then send `printf 'wrong\n{"event":"Stop","payload":{}}\n' | nc 127.0.0.1 <port>`. The connection closes without a reply and no turn ends in the app.
+- [ ] The app page has a Content Security Policy: in the devtools of the main window, no CSP violations appear while opening a course, viewing a PDF and an HTML deck, and using the terminal.

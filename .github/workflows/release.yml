@@ -2,8 +2,9 @@ name: Release
 on:
   push:
     tags: ['v*']
+# Read-only by default; only the job that creates the release may write.
 permissions:
-  contents: write
+  contents: read
 jobs:
   # Static Linux helper that runs inside WSL; built once on Linux and bundled into the Windows installer.
   linux-helper:
@@ -22,6 +23,8 @@ jobs:
           if-no-files-found: error
   release:
     needs: linux-helper
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
