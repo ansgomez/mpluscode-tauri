@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 240 240">
+  <!-- M+Code app icon: a deck of slides with a spark (an agent edits the deck). -->
+  <!-- macOS icon grid: 10% inset, so the tile is 824/1024 of the canvas. -->
+  <g transform="translate(12,12) scale(0.9)">
+    <rect width="240" height="240" rx="54" fill="#ff6b57"/>
+    <rect x="66" y="58" width="140" height="92" rx="10" fill="#ffffff" opacity="0.4"/>
+    <rect x="52" y="76" width="140" height="92" rx="10" fill="#ffffff" opacity="0.7"/>
+    <rect x="38" y="94" width="140" height="92" rx="10" fill="#ffffff"/>
+    <rect x="56" y="114" width="70" height="11" rx="5.5" fill="#1d2433"/>
+    <rect x="56" y="136" width="100" height="8" rx="4" fill="#c9ced8"/>
+    <rect x="56" y="152" width="80" height="8" rx="4" fill="#c9ced8"/>
+    <path d="M190 150 l9 24 24 9 -24 9 -9 24 -9 -24 -24 -9 24 -9z" fill="#1d2433" stroke="#1d2433" stroke-width="5" stroke-linejoin="round"/>
+  </g>
+</svg>

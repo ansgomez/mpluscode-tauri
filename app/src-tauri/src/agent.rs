@@ -200,20 +200,24 @@ pub fn find_helper() -> Option<PathBuf> {
     helper_candidates(&exe).into_iter().find(|p| p.is_file())
 }
 
-/// The Linux helper run inside WSL on Windows, as a WSL path. Task 10 bundles it at
-/// `resources/linux/mpluscode-hook` next to the executable.
-pub fn wsl_helper_path(exe: &Path) -> Option<String> {
+/// The Linux helper run inside WSL on Windows, as a WSL path. Tauri puts the bundled resource
+/// `resources/linux/mpluscode-hook` in the resource dir, which on Windows is the executable's
+/// directory. `exists` checks the Windows path; a helper that is not bundled gives `None`.
+pub fn wsl_helper_path(exe: &Path, exists: impl Fn(&str) -> bool) -> Option<String> {
     // String based, so the Windows layout is testable on any host.
     let s = exe.to_string_lossy();
     let cut = s.rfind(['\\', '/'])?;
-    let dir = &s[..cut];
-    to_wsl(Path::new(&format!("{dir}\\resources\\linux\\mpluscode-hook")))
+    let win = format!("{}\\resources\\linux\\mpluscode-hook", &s[..cut]);
+    if !exists(&win) {
+        return None;
+    }
+    to_wsl(Path::new(&win))
 }
 
 /// The hook command for `claude_settings_json` (quoted for the shell), if a helper exists.
 pub fn hook_command(platform: Platform) -> Option<String> {
     match platform {
-        Platform::Windows => wsl_helper_path(&std::env::current_exe().ok()?).map(|p| sh_quote(&p)),
+        Platform::Windows => wsl_helper_path(&std::env::current_exe().ok()?, |p| Path::new(p).is_file()).map(|p| sh_quote(&p)),
         Platform::Unix => find_helper().map(|p| sh_quote(&p.to_string_lossy())),
     }
 }
@@ -390,10 +394,22 @@ mod tests {
             assert!(c[1].ends_with(Path::new("target/debug").join(HELPER_NAME)));
         }
         assert_eq!(
-            wsl_helper_path(Path::new(r"C:\Program Files\M+Code\mpluscode.exe")).as_deref(),
+            wsl_helper_path(Path::new(r"C:\Program Files\M+Code\mpluscode.exe"), |_| true).as_deref(),
             Some("/mnt/c/Program Files/M+Code/resources/linux/mpluscode-hook")
         );
-        assert_eq!(wsl_helper_path(Path::new("/usr/bin/x")), None);
+        assert_eq!(wsl_helper_path(Path::new("/usr/bin/x"), |_| true), None);
+    }
+
+    #[test]
+    fn wsl_helper_requires_bundled_file() {
+        let exe = Path::new(r"C:\Program Files\M+Code\mpluscode.exe");
+        let want = r"C:\Program Files\M+Code\resources\linux\mpluscode-hook";
+        assert_eq!(
+            wsl_helper_path(exe, |p| p == want).as_deref(),
+            Some("/mnt/c/Program Files/M+Code/resources/linux/mpluscode-hook")
+        );
+        // Not bundled: no helper, so the app uses the hooks-unreachable path.
+        assert_eq!(wsl_helper_path(exe, |_| false), None);
     }
 
     #[test]

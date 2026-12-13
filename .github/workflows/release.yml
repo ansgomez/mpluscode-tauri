@@ -1,0 +1,67 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  # Static Linux helper that runs inside WSL; built once on Linux and bundled into the Windows installer.
+  linux-helper:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release -p mpluscode-hook --target x86_64-unknown-linux-musl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-helper
+          path: target/x86_64-unknown-linux-musl/release/mpluscode-hook
+          if-no-files-found: error
+  release:
+    needs: linux-helper
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - name: Install frontend dependencies
+        run: npm ci
+        working-directory: app
+      - name: Prepare helper (Unix)
+        if: runner.os != 'Windows'
+        run: scripts/prepare-sidecar.sh
+      - name: Prepare helper (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: scripts/prepare-sidecar.ps1
+      - name: Fetch Linux helper (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-helper
+          path: app/src-tauri/resources/linux
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: app
+          tagName: ${{ github.ref_name }}
+          releaseName: 'M+Code ${{ github.ref_name }}'
+          releaseDraft: true
+          prerelease: false
