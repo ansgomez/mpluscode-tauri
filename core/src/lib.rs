@@ -1,9 +1,12 @@
 //! Pure logic for M+Code (no UI, no process spawning).
 
 pub mod build;
+pub mod context;
 pub mod discovery;
+pub mod hooks;
 pub mod navigation;
 pub mod pdf_projects;
+pub mod scan;
 pub mod settings;
 pub mod shell;
 pub mod slides;
@@ -21,3 +24,6 @@ pub use build::{build_command, wrap_command, Env, Platform};
 pub use settings::{AgentKind, CourseSettings, SettingsStore, DEFAULT_CLAUDE_COMMAND};
 pub use shell::sh_quote;
 pub use wsl::{from_wsl, is_wsl_unc, to_wsl};
+pub use context::{context_line, style_guide, TurnContext, NO_COMMIT};
+pub use hooks::{claude_settings_json, parse_hook, HookEvent, HookRequest, HookResponse, MAX_PAYLOAD};
+pub use scan::{changed_files, first_changed_slide, scan_tree, TreeState};
