@@ -18,8 +18,15 @@ Run this on a fresh install of a release build. Automated tests cover the logic;
 
 - [ ] The PDF loads in the viewer.
 - [ ] An HTML deck loads with its fonts.
-- [ ] In an HTML deck, the slide follows the sidebar selection, and selecting a slide in the deck moves the sidebar.
-- [ ] Video plays in an HTML deck.
+- [ ] In an HTML deck, the slide follows the sidebar selection, and selecting a slide in the deck moves the sidebar (the deck reports its slide through the `/__mpc/slide` beacon; no requests to it fail in the deck's network tab).
+- [ ] Video plays in an HTML deck. Switching to PDF or to another deck stops it (the deck view is unloaded).
+- [ ] The HTML deck view (its own webview, laid over the viewer) sits exactly on the viewer area, with no gap or overlap at the edges:
+  - after resizing the window (wider, narrower, taller, maximised, and back);
+  - while and after dragging both splitters, and when the build log or a notice opens or closes;
+  - after switching PDF → HTML → PDF → HTML, and between decks (in PDF mode no deck view is left on top of the PDF);
+  - with the window on a second screen with another scale factor (Windows and Linux: 100 % and 150 %).
+- [ ] Opening Settings or the Recent menu hides the HTML deck view (the dialog and the menu are fully visible and usable); closing them shows it again at the same place.
+- [ ] Opening a folder without decks, or closing the deck, leaves no deck view behind.
 - [ ] A PDF project reloads after the PDF is rewritten, and keeps the page.
 
 ## Agent
@@ -46,13 +53,15 @@ Run this on a fresh install of a release build. Automated tests cover the logic;
 
 Do these on Windows (WebView2), Linux (WebKitGTK) and macOS (WebKit).
 
-- [ ] The deck iframe cannot call the app. Open the devtools, pick the deck iframe as the console context (Windows: right-click the deck, Inspect; the frame shows up as `http://mpc.localhost/...`) and run:
-  - `typeof window.__TAURI_INTERNALS__`. On macOS and Linux expected `"undefined"`. On Windows (WebView2) Tauri injects its scripts into subframes, so it may be `"object"`; then the next check must fail.
-  - `window.__TAURI_INTERNALS__.invoke('get_settings').then(r => console.log('LEAK', r), e => console.log('refused', e))`. Expected: `refused` (or a TypeError where the object is undefined), never `LEAK`. Also try `invoke('plugin:clipboard-manager|write_text', {text: 'x'})`: refused, and the clipboard is unchanged.
-  - `origin`. Expected: `"null"` (the iframe sandbox has no `allow-same-origin`).
+- [ ] The deck view cannot call the app. HTML decks run in their own webview (label `deck`), which has no capability; the app refuses its commands by webview label. Open the devtools of the deck view (right-click the deck, Inspect; its URL is `mpc://localhost/...`, on Windows `http://mpc.localhost/...`) and run:
+  - `typeof window.__TAURI_INTERNALS__`. It is `"undefined"`, or `"object"` (Tauri injects its IPC script into every webview); then the next checks must fail.
+  - `window.__TAURI_INTERNALS__.invoke('get_settings').then(r => console.log('LEAK', r), e => console.log('refused', e))`. Expected: `refused`, never `LEAK`. The app's log (terminal of `tauri dev`) says `refused command get_settings from the "deck" webview`.
+  - The same with `invoke('get_settings', {}, {headers: {Origin: 'http://tauri.localhost'}})`: still refused (headers do not matter).
+  - `invoke('plugin:event|listen', {event: 'agent-output', target: {kind: 'Any'}, handler: 1})` and `invoke('plugin:dialog|open', {options: {}})`: refused (not allowed by any capability).
+  - `invoke('plugin:clipboard-manager|write_text', {text: 'x'})`: refused, and the clipboard is unchanged. The main page cannot either: no webview has a clipboard permission (Copy context writes the clipboard from the backend).
   - `fetch('ipc://localhost/get_settings')` (Windows: `http://ipc.localhost/get_settings`) fails (blocked by the deck's CSP).
-- [ ] The deck cannot send data out: in the deck iframe's console, `fetch('https://example.com')` and `new Image().src` with an `http:` URL are blocked (CSP errors in the console); `navigator.sendBeacon('https://example.com', 'x')` returns false or is blocked.
-- [ ] With the opaque deck origin, a Marp deck still works: its fonts load (no CORS errors in the console), images and videos show, and the slide follows the sidebar and moves it back (postMessage).
-- [ ] A deck link with `target="_top"` (add `<a href="https://example.com" target="_top">x</a>` to a test deck, rebuild, click it) does not replace the app: the app stays, and the link opens in the system browser or nothing happens.
+- [ ] The deck cannot send data out: in the deck view's console, `fetch('https://example.com')`, `fetch('/AGENTS.md')` and `new Image().src` with an `http:` URL are blocked (CSP errors in the console); `navigator.sendBeacon('https://example.com', 'x')` returns false or is blocked. `fetch('/__mpc/slide?n=%232')` is allowed (204) and moves the sidebar to slide 2.
+- [ ] A Marp deck still works in the deck view: its fonts load, images and videos show, and the slide follows the sidebar and moves it back.
+- [ ] Deck links stay out of the app: add `<a href="https://example.com">a</a>`, `<a href="https://example.com" target="_blank">b</a>` and `<a href="file:///etc/hosts">c</a>` to a test deck, rebuild, click each. `a` and `b` open in the system browser and the deck stays; `c` does nothing. In the deck console, `location = 'tauri://localhost/'` (Windows: `'http://tauri.localhost/'`) is blocked and the deck stays.
 - [ ] The hook port refuses requests without the token: while the agent runs, read the port from `MPLUSCODE_HOOK_ADDR` in the agent's environment, then send `printf 'wrong\n{"event":"Stop","payload":{}}\n' | nc 127.0.0.1 <port>`. The connection closes without a reply and no turn ends in the app.
-- [ ] The app page has a Content Security Policy: in the devtools of the main window, no CSP violations appear while opening a course, viewing a PDF and an HTML deck, and using the terminal.
+- [ ] The app page has a Content Security Policy (with `frame-src 'none'`: it embeds no frames): in the devtools of the main window, no CSP violations appear while opening a course, viewing a PDF and an HTML deck, and using the terminal.
