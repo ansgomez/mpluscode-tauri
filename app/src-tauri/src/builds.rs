@@ -245,12 +245,13 @@ impl Shared {
                 }
             };
             let (state, message) = self.run_job(&job, gen);
+            // Report before going idle: wait_idle callers expect the final status to be out.
+            (self.status)(&job, state, &message);
             {
                 let mut q = self.q.lock().unwrap();
                 q.running = false;
                 self.cv.notify_all();
             }
-            (self.status)(&job, state, &message);
         }
     }
 
@@ -406,6 +407,24 @@ mod tests {
         assert_eq!(fake.runs.lock().unwrap().len(), 1);
         let last = seen.lock().unwrap().last().cloned().unwrap();
         assert_eq!((last.2, last.3.as_str()), (BuildState::Failed, "build failed (exit 2)"));
+    }
+
+    #[test]
+    fn final_status_is_reported_before_idle() {
+        // A slow status sink (the app emits an event) must not let wait_idle return first.
+        let fake = Fake::new(&[2], false);
+        let seen: Seen = Arc::default();
+        let s = seen.clone();
+        let q = BuildQueue::new(fake, Duration::from_millis(1), Arc::new(move |j, st, m| {
+            if st != BuildState::Running {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            s.lock().unwrap().push((j.deck_index, j.kind, st, m.to_string()))
+        }));
+        q.enqueue(job(3, BuildKind::Pdf));
+        assert!(q.wait_idle(Duration::from_secs(5)));
+        let last = seen.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(last.2, BuildState::Failed);
     }
 
     /// Prints `text` and exits with `code`.

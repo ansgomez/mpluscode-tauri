@@ -394,13 +394,16 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use mpluscode_core::CourseSettings;
 
+    #[cfg(unix)]
     #[derive(Default)]
     struct Rec {
         out: Mutex<Vec<String>>,
         exits: Mutex<Vec<Option<i32>>>,
     }
+    #[cfg(unix)]
     impl AgentSink for Rec {
         fn output(&self, chunk: String) {
             self.out.lock().unwrap().push(chunk);

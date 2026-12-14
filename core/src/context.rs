@@ -73,7 +73,7 @@ fn locate(root: &Path, deck_folder: Option<&Path>) -> Vec<String> {
     if has("toolkit/SYNTAX.md") { out.push("toolkit/SYNTAX.md".into()); }
     if out.is_empty() && has("STYLE.md") { out.push("STYLE.md".into()); }
     let Some(folder) = deck_folder else { return out };
-    let mut add = |file: std::path::PathBuf, out: &mut Vec<String>| {
+    let add = |file: std::path::PathBuf, out: &mut Vec<String>| {
         if let Some(rel) = rel_to(&file, root) {
             if !out.contains(&rel) && file.is_file() { out.push(rel); }
         }
