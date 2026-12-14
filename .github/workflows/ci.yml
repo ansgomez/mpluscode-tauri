@@ -40,7 +40,7 @@ jobs:
           New-Item -ItemType Directory -Force app/src-tauri/resources/linux | Out-Null
           New-Item -ItemType File -Force app/src-tauri/resources/linux/mpluscode-hook | Out-Null
       - name: Rust tests
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
       - name: Frontend tests
         run: npm test
         working-directory: app

@@ -89,7 +89,19 @@ mod tests {
 
     fn set_age(p: &std::path::Path, secs_ago: u64) {
         let t = SystemTime::now() - Duration::from_secs(secs_ago);
-        let f = if p.is_dir() { File::open(p) } else { File::options().write(true).open(p) }.unwrap();
+        let mut o = File::options();
+        if p.is_dir() {
+            o.read(true);
+            // Windows opens a directory only with backup semantics; setting times needs write access.
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                o.write(true).custom_flags(0x0200_0000); // FILE_FLAG_BACKUP_SEMANTICS
+            }
+        } else {
+            o.write(true);
+        }
+        let f = o.open(p).unwrap();
         f.set_times(FileTimes::new().set_modified(t)).unwrap();
     }
 
