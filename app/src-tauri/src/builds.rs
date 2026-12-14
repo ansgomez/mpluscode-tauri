@@ -157,11 +157,13 @@ impl BuildQueue {
             if q.stop || q.pending.iter().any(|p| p.same(&job)) {
                 return false;
             }
-            q.pending.push_back(job.clone());
+            // Reported before the worker can see the job, so "queued" never lands after its result.
+            // The status sink must not call back into the queue (the app's only takes session state).
+            (self.shared.status)(&job, BuildState::Queued, "");
+            q.pending.push_back(job);
             self.ensure_worker();
             self.shared.cv.notify_all();
         }
-        (self.shared.status)(&job, BuildState::Queued, "");
         true
     }
 
@@ -423,8 +425,8 @@ mod tests {
         }));
         q.enqueue(job(3, BuildKind::Pdf));
         assert!(q.wait_idle(Duration::from_secs(5)));
-        let last = seen.lock().unwrap().last().cloned().unwrap();
-        assert_eq!(last.2, BuildState::Failed);
+        let states: Vec<BuildState> = seen.lock().unwrap().iter().map(|s| s.2).collect();
+        assert_eq!(states, [BuildState::Queued, BuildState::Running, BuildState::Failed]);
     }
 
     /// Prints `text` and exits with `code`.
